@@ -256,32 +256,66 @@ function Save-BackupBatch($batch,$schema) {
    }
    foreach($requiredNim in $nims){if(-not $academicFoundNims.ContainsKey(([string]$requiredNim).Trim())){throw ('Payload backup tidak lengkap: NIM '+$requiredNim+' tidak memiliki data akademik di tabel manapun dalam batch.')}}
   }
+  $scopeText = ([string]$batch.backupScope).Trim().ToUpperInvariant()
+  $scopeMode = ''; $scopeStart = ''; $scopeEnd = ''
+  if ($scopeText.StartsWith('SINGLE:')) {
+   $scopeMode = 'SINGLE'; $scopeEnd = $scopeText.Substring(7).Trim()
+  } elseif ($scopeText.StartsWith('UP_TO:')) {
+   $scopeMode = 'UP_TO'; $scopeEnd = $scopeText.Substring(6).Trim()
+  } elseif ($scopeText.StartsWith('RANGE:')) {
+   $parts = $scopeText.Substring(6).Split('-')
+   if ($parts.Length -eq 2) { $scopeMode = 'RANGE'; $scopeStart = $parts[0].Trim(); $scopeEnd = $parts[1].Trim() }
+  }
+  $nimsTable = [System.Data.DataTable]::new()
+  [void]$nimsTable.Columns.Add('nim1', [string])
+  $seenBatchNims = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($batchNim in $nims) {
+   $cleanBatchNim = ([string]$batchNim).Trim()
+   if (-not [string]::IsNullOrWhiteSpace($cleanBatchNim) -and $seenBatchNims.Add($cleanBatchNim)) {
+    [void]$nimsTable.Rows.Add($cleanBatchNim)
+   }
+  }
+  $createNims = $cn.CreateCommand(); $createNims.Transaction = $tx
+  $createNims.CommandText = 'CREATE TABLE #BatchNims (nim1 CHAR(9) NOT NULL PRIMARY KEY);'
+  [void]$createNims.ExecuteNonQuery()
+  $nimBulk = [System.Data.SqlClient.SqlBulkCopy]::new($cn, [System.Data.SqlClient.SqlBulkCopyOptions]::TableLock, $tx)
+  try {
+   $nimBulk.DestinationTableName = '#BatchNims'; $nimBulk.BatchSize = $nimsTable.Rows.Count; $nimBulk.BulkCopyTimeout = 120
+   [void]$nimBulk.ColumnMappings.Add('nim1', 'nim1')
+   $nimBulk.WriteToServer($nimsTable)
+  } finally { $nimBulk.Close() }
+
   foreach($target in $targetTables){
    $columns=@($schema.tables|Where-Object{$_.table -eq $target}|Sort-Object order)
-   $keyColumns=@(Get-BackupKeyColumns $target $columns)
+   if($columns.Count -eq 0){throw ('Schema tabel '+$target+' tidak ditemukan. Backup dibatalkan.')}
+   $delCmd = $cn.CreateCommand(); $delCmd.Transaction = $tx; $delCmd.CommandTimeout = 600
+   $scopeClause = ''
+   if ($target -ne 'tbio01_backup' -and $scopeMode -ne '') {
+    if ($scopeMode -eq 'SINGLE') {
+     $scopeClause = ' AND target.th_akdk=@scopeEnd'
+     [void]$delCmd.Parameters.Add('@scopeEnd', [System.Data.SqlDbType]::Char, 5); $delCmd.Parameters['@scopeEnd'].Value = $scopeEnd
+    } elseif ($scopeMode -eq 'UP_TO') {
+     $scopeClause = ' AND target.th_akdk<=@scopeEnd'
+     [void]$delCmd.Parameters.Add('@scopeEnd', [System.Data.SqlDbType]::Char, 5); $delCmd.Parameters['@scopeEnd'].Value = $scopeEnd
+    } elseif ($scopeMode -eq 'RANGE') {
+     $scopeClause = ' AND target.th_akdk BETWEEN @scopeStart AND @scopeEnd'
+     [void]$delCmd.Parameters.Add('@scopeStart', [System.Data.SqlDbType]::Char, 5); $delCmd.Parameters['@scopeStart'].Value = $scopeStart
+     [void]$delCmd.Parameters.Add('@scopeEnd', [System.Data.SqlDbType]::Char, 5); $delCmd.Parameters['@scopeEnd'].Value = $scopeEnd
+    }
+   }
+   $delCmd.CommandText = 'DELETE target FROM dbo.' + (Quote-Id $target) + ' target JOIN #BatchNims bn ON bn.nim1=target.nim1 WHERE 1=1' + $scopeClause + ';'
+   [void]$delCmd.ExecuteNonQuery()
+
    $rows=@($batch.tables.$target)
    if($rows.Count -gt 0){
     $data=New-BackupDataTable $cn $tx $target $columns $rows
     if($null -ne $data -and $data.Rows.Count -gt 0){
-     $stage='#BackupStage_'+([Guid]::NewGuid().ToString('N'))
-     $columnNames=@($data.Columns|ForEach-Object{$_.ColumnName})
-     $quotedColumns=@($columnNames|ForEach-Object{Quote-Id $_})
-     $create=$cn.CreateCommand();$create.Transaction=$tx
-     $create.CommandText='SELECT TOP (0) '+($quotedColumns -join ',')+' INTO '+(Quote-Id $stage)+' FROM dbo.'+(Quote-Id $target)+';'
-     [void]$create.ExecuteNonQuery()
      $bulk=[System.Data.SqlClient.SqlBulkCopy]::new($cn,[System.Data.SqlClient.SqlBulkCopyOptions]::TableLock,$tx)
      try{
-      $bulk.DestinationTableName=(Quote-Id $stage);$bulk.BatchSize=$data.Rows.Count;$bulk.BulkCopyTimeout=600
+      $bulk.DestinationTableName='dbo.'+(Quote-Id $target);$bulk.BatchSize=$data.Rows.Count;$bulk.BulkCopyTimeout=600
       foreach($column in $data.Columns){[void]$bulk.ColumnMappings.Add($column.ColumnName,$column.ColumnName)}
       $bulk.WriteToServer($data)
      }finally{$bulk.Close()}
-     $usableKeys=@($keyColumns|Where-Object{$columnNames -contains [string]$_.name})
-     if($usableKeys.Count -ne $keyColumns.Count){throw ('Payload '+$target+' tidak memuat seluruh primary key. Backup dibatalkan.')}
-     $on=@($usableKeys|ForEach-Object{'(target.'+(Quote-Id $_.name)+'=source.'+(Quote-Id $_.name)+' OR (target.'+(Quote-Id $_.name)+' IS NULL AND source.'+(Quote-Id $_.name)+' IS NULL))'}) -join ' AND '
-     $updates=@($columnNames|Where-Object{$columnName=$_; -not ($usableKeys|Where-Object{[string]$_.name -eq $columnName})}|ForEach-Object{'target.'+(Quote-Id $_)+'=source.'+(Quote-Id $_)})
-     $merge=$cn.CreateCommand();$merge.Transaction=$tx;$merge.CommandTimeout=600
-     $merge.CommandText='MERGE dbo.'+(Quote-Id $target)+' WITH (HOLDLOCK) AS target USING '+(Quote-Id $stage)+' AS source ON '+$on+' '+$(if($updates.Count -gt 0){'WHEN MATCHED THEN UPDATE SET '+($updates -join ',')+' '}else{''})+'WHEN NOT MATCHED BY TARGET THEN INSERT ('+($quotedColumns -join ',')+') VALUES ('+(($columnNames|ForEach-Object{'source.'+(Quote-Id $_)}) -join ',')+');'
-     [void]$merge.ExecuteNonQuery()
     }
    }
   }
