@@ -524,15 +524,17 @@ FROM FastRows
 "@
  if ($TableName -eq 'tbio01') {
   $sql = @"
-;WITH PeriodNims AS (
- SELECT DISTINCT nim1 FROM dbo.treg_backup WHERE th_akdk = @ta
- UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
- UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta
-),
-FastRows AS (
+IF OBJECT_ID('tempdb..#PeriodNimsL1') IS NOT NULL DROP TABLE #PeriodNimsL1;
+CREATE TABLE #PeriodNimsL1 (nim1 CHAR(9) NOT NULL PRIMARY KEY);
+INSERT #PeriodNimsL1(nim1)
+SELECT DISTINCT nim1 FROM dbo.treg_backup WHERE th_akdk = @ta
+UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
+UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta;
+
+;WITH FastRows AS (
  SELECT BINARY_CHECKSUM($FastChecksumExpr) AS Bc,
         CHECKSUM($FastChecksumExpr) AS Cs
- FROM PeriodNims pn
+ FROM #PeriodNimsL1 pn
  JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
 )
 $fastAgg;
@@ -570,17 +572,19 @@ function Get-BackupBucketDigests([System.Data.SqlClient.SqlConnection]$Cn, [stri
  $backupTable = $TableName + '_backup'
  if ($TableName -eq 'tbio01') {
   $sql = @"
-;WITH PeriodNims AS (
- SELECT DISTINCT nim1 FROM dbo.treg_backup WHERE th_akdk = @ta
- UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
- UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta
-),
-FastRows AS (
+IF OBJECT_ID('tempdb..#PeriodNimsL2') IS NOT NULL DROP TABLE #PeriodNimsL2;
+CREATE TABLE #PeriodNimsL2 (nim1 CHAR(9) NOT NULL PRIMARY KEY);
+INSERT #PeriodNimsL2(nim1)
+SELECT DISTINCT nim1 FROM dbo.treg_backup WHERE th_akdk = @ta
+UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
+UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta;
+
+;WITH FastRows AS (
  SELECT
   CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
   BINARY_CHECKSUM($FastChecksumExpr) AS Bc,
   CHECKSUM($FastChecksumExpr) AS Cs
- FROM PeriodNims pn
+ FROM #PeriodNimsL2 pn
  JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
 )
 SELECT BucketId, COUNT_BIG(Bc) AS RowCnt,
@@ -642,29 +646,28 @@ function Get-BackupBucketRows([System.Data.SqlClient.SqlConnection]$Cn, [string]
  $backupTable = $TableName + '_backup'
  $canonicalExpr = [string]$TableMeta.canonicalExpr
  $keyExpr = [string]$TableMeta.keyExpr
- $previewExpr = [string]$TableMeta.previewExpr
  if ($TableName -eq 'tbio01') {
   $sql = @"
-;WITH PeriodNims AS (
- SELECT DISTINCT nim1 FROM dbo.treg_backup WHERE th_akdk = @ta
- UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
- UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta
-),
-Scoped AS (
+IF OBJECT_ID('tempdb..#PeriodNimsL3') IS NOT NULL DROP TABLE #PeriodNimsL3;
+CREATE TABLE #PeriodNimsL3 (nim1 CHAR(9) NOT NULL PRIMARY KEY);
+INSERT #PeriodNimsL3(nim1)
+SELECT DISTINCT nim1 FROM dbo.treg_backup WHERE th_akdk = @ta
+UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
+UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta;
+
+;WITH Scoped AS (
  SELECT
   LTRIM(RTRIM(src.nim1)) AS Nim1,
   CONVERT(NVARCHAR(240), $keyExpr) AS BaseKey,
-  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', $canonicalExpr), 2)) AS RowHash,
-  (SELECT $previewExpr FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
- FROM PeriodNims pn
+  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', $canonicalExpr), 2)) AS RowHash
+ FROM #PeriodNimsL3 pn
  JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
  WHERE CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) IN (SELECT CONVERT(INT, [value]) FROM OPENJSON(@bidsJson))
 )
 SELECT
  Nim1,
  LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N'#' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'' END, 250) AS RowKey,
- RowHash,
- PreviewJson
+ RowHash
 FROM Scoped
 ORDER BY Nim1, RowKey;
 "@
@@ -674,8 +677,7 @@ ORDER BY Nim1, RowKey;
  SELECT
   LTRIM(RTRIM(src.nim1)) AS Nim1,
   CONVERT(NVARCHAR(240), $keyExpr) AS BaseKey,
-  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', $canonicalExpr), 2)) AS RowHash,
-  (SELECT $previewExpr FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', $canonicalExpr), 2)) AS RowHash
  FROM dbo.[$backupTable] src
  WHERE src.th_akdk = @ta
    AND CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) IN (SELECT CONVERT(INT, [value]) FROM OPENJSON(@bidsJson))
@@ -683,8 +685,7 @@ ORDER BY Nim1, RowKey;
 SELECT
  Nim1,
  LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N'#' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'' END, 250) AS RowKey,
- RowHash,
- PreviewJson
+ RowHash
 FROM Scoped
 ORDER BY Nim1, RowKey;
 "@
@@ -703,20 +704,88 @@ ORDER BY Nim1, RowKey;
  $rd = $cmd.ExecuteReader()
  try {
   while ($rd.Read()) {
-   $previewObj = $null
-   $pj = [string]$rd['PreviewJson']
-   if (-not [string]::IsNullOrWhiteSpace($pj)) {
-    $previewObj = ($pj | ConvertFrom-Json)
-   }
    [void]$rows.Add([pscustomobject]@{
     nim1    = [string]$rd['Nim1']
     rowKey  = [string]$rd['RowKey']
     rowHash = [string]$rd['RowHash']
-    preview = $previewObj
    })
   }
  } finally { $rd.Close() }
  return ,$rows.ToArray()
+}
+function Get-BackupDiffRowPreviews([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [object]$TableMeta, [object[]]$NeedKeys) {
+ if (@($NeedKeys).Count -eq 0) { return ,@() }
+ $backupTable = $TableName + '_backup'
+ $canonicalExpr = [string]$TableMeta.canonicalExpr
+ $keyExpr = [string]$TableMeta.keyExpr
+ $previewExpr = [string]$TableMeta.previewExpr
+ $nims = @($NeedKeys | ForEach-Object { [string]$_.nim1 } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+ if ($nims.Count -eq 0) { return ,@() }
+ $nimsJson = ConvertTo-Json -InputObject @($nims) -Compress
+ $keysSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+ foreach ($nk in $NeedKeys) {
+  if (-not [string]::IsNullOrWhiteSpace([string]$nk.rowKey)) { [void]$keysSet.Add([string]$nk.rowKey) }
+ }
+ if ($TableName -eq 'tbio01') {
+  $sql = @"
+;WITH TargetNims AS (
+ SELECT CONVERT(CHAR(9), LTRIM(RTRIM([value]))) AS Nim1 FROM OPENJSON(@nimsJson)
+),
+Scoped AS (
+ SELECT
+  CONVERT(NVARCHAR(240), $keyExpr) AS BaseKey,
+  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', $canonicalExpr), 2)) AS RowHash,
+  (SELECT $previewExpr FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+ FROM TargetNims tn
+ JOIN dbo.tbio01_backup src ON src.nim1 = tn.Nim1
+)
+SELECT
+ LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N'#' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'' END, 250) AS RowKey,
+ PreviewJson
+FROM Scoped;
+"@
+ } else {
+  $sql = @"
+;WITH TargetNims AS (
+ SELECT CONVERT(CHAR(9), LTRIM(RTRIM([value]))) AS Nim1 FROM OPENJSON(@nimsJson)
+),
+Scoped AS (
+ SELECT
+  CONVERT(NVARCHAR(240), $keyExpr) AS BaseKey,
+  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', $canonicalExpr), 2)) AS RowHash,
+  (SELECT $previewExpr FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+ FROM dbo.[$backupTable] src
+ JOIN TargetNims tn ON tn.Nim1 = src.nim1
+ WHERE src.th_akdk = @ta
+)
+SELECT
+ LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N'#' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'' END, 250) AS RowKey,
+ PreviewJson
+FROM Scoped;
+"@
+ }
+ $cmd = $Cn.CreateCommand()
+ $cmd.CommandTimeout = 300
+ $cmd.CommandText = $sql
+ [void]$cmd.Parameters.Add('@ta', [System.Data.SqlDbType]::Char, 5)
+ $cmd.Parameters['@ta'].Value = $ThAkdk
+ [void]$cmd.Parameters.Add('@nimsJson', [System.Data.SqlDbType]::NVarChar, -1)
+ $cmd.Parameters['@nimsJson'].Value = $nimsJson
+ $previews = [Collections.Generic.List[object]]::new()
+ $rd = $cmd.ExecuteReader()
+ try {
+  while ($rd.Read()) {
+   $rk = [string]$rd['RowKey']
+   if (-not $keysSet.Contains($rk)) { continue }
+   $pj = [string]$rd['PreviewJson']
+   $previewObj = if (-not [string]::IsNullOrWhiteSpace($pj)) { ($pj | ConvertFrom-Json) } else { $null }
+   [void]$previews.Add([pscustomobject]@{
+    rowKey  = $rk
+    preview = $previewObj
+   })
+  }
+ } finally { $rd.Close() }
+ return ,$previews.ToArray()
 }
 function Update-VerificationProgress([string]$VerificationId, [string]$ProgressMessage, [bool]$DatabaseReady) {
  if ([string]::IsNullOrWhiteSpace($VerificationId)) { return }
@@ -761,7 +830,7 @@ function Process-ContentVerificationJobs($database) {
   $stepIndex = 0
   $periodIndex = 0
   $diffCapReached = $false
-  $bucketBatchSize = 8
+  $bucketBatchSize = 16
   foreach ($ta in $periods) {
    $periodIndex++
    $periodDigests = [Collections.Generic.List[object]]::new()
@@ -801,6 +870,12 @@ function Process-ContentVerificationJobs($database) {
      $batchIds = [int[]]@($mismatchedBuckets[$bStart..$bEnd])
      $rows = Get-BackupBucketRows $cn $mTa $tbl $tMeta $batchIds $bucketCount
      $r3Result = Invoke-AgentApi 'verifyrows' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $mTa; tableName = $tbl; bucketIds = @($batchIds); rows = @($rows) } 900
+     if ($null -ne $r3Result.needPreviewKeys -and @($r3Result.needPreviewKeys).Count -gt 0) {
+      $previews = Get-BackupDiffRowPreviews $cn $mTa $tbl $tMeta @($r3Result.needPreviewKeys)
+      if (@($previews).Count -gt 0) {
+       [void](Invoke-AgentApi 'verifypreviews' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $mTa; tableName = $tbl; previews = @($previews) } 300)
+      }
+     }
      if ($r3Result.diffCapReached -or ([int]$r3Result.storedTotalDiffs -ge 500)) {
       $diffCapReached = $true
       Write-AgentLog ("Verifikasi isi job $vId mencapai batas 500 rincian perbedaan; melanjutkan periode berikutnya.")

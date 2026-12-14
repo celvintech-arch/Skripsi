@@ -961,7 +961,7 @@ BEGIN
         VerificationId UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_BackupContentVerificationJob PRIMARY KEY DEFAULT NEWID(),
         AgentId UNIQUEIDENTIFIER NOT NULL,
         TargetThAkdk CHAR(5) NULL,
-        BucketCount INT NOT NULL CONSTRAINT DF_BackupContentVerificationJob_BucketCount DEFAULT(32),
+        BucketCount INT NOT NULL CONSTRAINT DF_BackupContentVerificationJob_BucketCount DEFAULT(128),
         Status VARCHAR(20) NOT NULL CONSTRAINT DF_BackupContentVerificationJob_Status DEFAULT('WAITING'),
         RequestedBy VARCHAR(50) NOT NULL,
         MatchedTables INT NOT NULL CONSTRAINT DF_BackupContentVerificationJob_MatchedTables DEFAULT(0),
@@ -1222,18 +1222,20 @@ BEGIN
         IF @curTable = 'tbio01'
         BEGIN
             SET @sql = N'
-                ;WITH PeriodNims AS (
-                    SELECT DISTINCT p.ThAkdk, r.nim1 FROM @p p JOIN dbo.treg r ON r.th_akdk = p.ThAkdk
-                    UNION
-                    SELECT DISTINCT p.ThAkdk, k.nim1 FROM @p p JOIN dbo.tkrs06 k ON k.th_akdk = p.ThAkdk
-                    UNION
-                    SELECT DISTINCT p.ThAkdk, a.nim1 FROM @p p JOIN dbo.t_absensi14 a ON a.th_akdk = p.ThAkdk
-                ),
-                FastRows AS (
+                IF OBJECT_ID(''tempdb..#LivePeriodNims'') IS NOT NULL DROP TABLE #LivePeriodNims;
+                CREATE TABLE #LivePeriodNims (ThAkdk CHAR(5) NOT NULL, nim1 CHAR(9) NOT NULL, PRIMARY KEY (ThAkdk, nim1));
+                INSERT #LivePeriodNims(ThAkdk, nim1)
+                SELECT DISTINCT p.ThAkdk, r.nim1 FROM @p p JOIN dbo.treg r ON r.th_akdk = p.ThAkdk
+                UNION
+                SELECT DISTINCT p.ThAkdk, k.nim1 FROM @p p JOIN dbo.tkrs06 k ON k.th_akdk = p.ThAkdk
+                UNION
+                SELECT DISTINCT p.ThAkdk, a.nim1 FROM @p p JOIN dbo.t_absensi14 a ON a.th_akdk = p.ThAkdk;
+
+                ;WITH FastRows AS (
                     SELECT pn.ThAkdk,
                            BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
                            CHECKSUM(' + @fastExpr + N') AS Cs
-                    FROM PeriodNims pn
+                    FROM #LivePeriodNims pn
                     JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
                 )
                 INSERT #LivePeriodDigests(ThAkdk, TableName, RowCnt, DigestHash)
@@ -1362,7 +1364,7 @@ BEGIN
     BEGIN
         SET @id = NEWID();
         INSERT dbo.BackupContentVerificationJob(VerificationId, AgentId, TargetThAkdk, BucketCount, Status, RequestedBy, ProgressMessage)
-        VALUES(@id, @agent, @cleanTa, 32, 'WAITING', @RequestedBy, 'Menunggu agent menghitung SHA-256 & Merkle digest database backup');
+        VALUES(@id, @agent, @cleanTa, 128, 'WAITING', @RequestedBy, 'Menunggu agent menghitung SHA-256 & Merkle digest database backup');
     END;
     COMMIT;
 
@@ -1431,7 +1433,7 @@ BEGIN
     BEGIN
         SET @VerificationId = NEWID();
         INSERT dbo.BackupContentVerificationJob(VerificationId, AgentId, TargetThAkdk, BucketCount, Status, RequestedBy, StartedAt, LeaseExpiresAt, ProgressMessage)
-        VALUES(@VerificationId, @agent, NULL, 32, 'PROCESSING', 'AgentAuto', SYSDATETIME(), DATEADD(MINUTE, 10, SYSDATETIME()), 'Membandingkan digest SHA-256 periode');
+        VALUES(@VerificationId, @agent, NULL, 128, 'PROCESSING', 'AgentAuto', SYSDATETIME(), DATEADD(MINUTE, 10, SYSDATETIME()), 'Membandingkan digest SHA-256 periode');
     END
     ELSE
     BEGIN
@@ -1589,17 +1591,19 @@ BEGIN
     IF @cleanTable = 'tbio01'
     BEGIN
         SET @sql = N'
-            ;WITH PeriodNims AS (
-                SELECT DISTINCT nim1 FROM dbo.treg WHERE th_akdk = @ta
-                UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE th_akdk = @ta
-                UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE th_akdk = @ta
-            ),
-            FastRows AS (
+            IF OBJECT_ID(''tempdb..#PeriodNimsL2'') IS NOT NULL DROP TABLE #PeriodNimsL2;
+            CREATE TABLE #PeriodNimsL2 (nim1 CHAR(9) NOT NULL PRIMARY KEY);
+            INSERT #PeriodNimsL2(nim1)
+            SELECT DISTINCT nim1 FROM dbo.treg WHERE th_akdk = @ta
+            UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE th_akdk = @ta
+            UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE th_akdk = @ta;
+
+            ;WITH FastRows AS (
                 SELECT
                     CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
                     BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
                     CHECKSUM(' + @fastExpr + N') AS Cs
-                FROM PeriodNims pn
+                FROM #PeriodNimsL2 pn
                 JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
             )
             INSERT #LiveBuckets(BucketId, LiveRowCount, LiveDigest)
@@ -1705,34 +1709,33 @@ BEGIN
     (
         Nim1 CHAR(9) NOT NULL,
         RowKey NVARCHAR(250) NOT NULL,
-        RowHash CHAR(64) NOT NULL,
-        PreviewJson NVARCHAR(MAX) NULL
+        RowHash CHAR(64) NOT NULL
     );
 
     IF @cleanTable = 'tbio01'
     BEGIN
         SET @sql = N'
-            ;WITH PeriodNims AS (
-                SELECT DISTINCT nim1 FROM dbo.treg WHERE th_akdk = @ta
-                UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE th_akdk = @ta
-                UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE th_akdk = @ta
-            ),
-            Scoped AS (
+            IF OBJECT_ID(''tempdb..#PeriodNimsL3'') IS NOT NULL DROP TABLE #PeriodNimsL3;
+            CREATE TABLE #PeriodNimsL3 (nim1 CHAR(9) NOT NULL PRIMARY KEY);
+            INSERT #PeriodNimsL3(nim1)
+            SELECT DISTINCT nim1 FROM dbo.treg WHERE th_akdk = @ta
+            UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE th_akdk = @ta
+            UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE th_akdk = @ta;
+
+            ;WITH Scoped AS (
                 SELECT
                     CONVERT(CHAR(9), LTRIM(RTRIM(src.nim1))) AS Nim1,
                     CONVERT(NVARCHAR(240), ' + @keyExpr + N') AS BaseKey,
-                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N'), 2)) AS RowHash,
-                    (SELECT ' + @prevExpr + N' FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
-                FROM PeriodNims pn
+                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N'), 2)) AS RowHash
+                FROM #PeriodNimsL3 pn
                 JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
                 JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
             )
-            INSERT #LiveRows(Nim1, RowKey, RowHash, PreviewJson)
+            INSERT #LiveRows(Nim1, RowKey, RowHash)
             SELECT
                 Nim1,
                 LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N''#'' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'''' END, 250),
-                RowHash,
-                PreviewJson
+                RowHash
             FROM Scoped;';
     END
     ELSE
@@ -1742,18 +1745,16 @@ BEGIN
                 SELECT
                     CONVERT(CHAR(9), LTRIM(RTRIM(src.nim1))) AS Nim1,
                     CONVERT(NVARCHAR(240), ' + @keyExpr + N') AS BaseKey,
-                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N'), 2)) AS RowHash,
-                    (SELECT ' + @prevExpr + N' FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N'), 2)) AS RowHash
                 FROM dbo.' + QUOTENAME(@cleanTable) + N' src
                 JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
                 WHERE src.th_akdk = @ta
             )
-            INSERT #LiveRows(Nim1, RowKey, RowHash, PreviewJson)
+            INSERT #LiveRows(Nim1, RowKey, RowHash)
             SELECT
                 Nim1,
                 LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N''#'' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'''' END, 250),
-                RowHash,
-                PreviewJson
+                RowHash
             FROM Scoped;';
     END;
 
@@ -1766,11 +1767,10 @@ BEGIN
         DiffType VARCHAR(25) NOT NULL,
         LiveRowHash CHAR(64) NULL,
         BackupRowHash CHAR(64) NULL,
-        LivePreviewJson NVARCHAR(MAX) NULL,
         BackupPreviewJson NVARCHAR(MAX) NULL
     );
 
-    INSERT @diffs(Nim1, RowKey, DiffType, LiveRowHash, BackupRowHash, LivePreviewJson, BackupPreviewJson)
+    INSERT @diffs(Nim1, RowKey, DiffType, LiveRowHash, BackupRowHash, BackupPreviewJson)
     SELECT
         COALESCE(l.Nim1, b.Nim1),
         COALESCE(l.RowKey, b.RowKey),
@@ -1781,7 +1781,6 @@ BEGIN
         END,
         l.RowHash,
         b.RowHash,
-        l.PreviewJson,
         b.PreviewJson
     FROM #LiveRows l
     FULL OUTER JOIN @backupRows b ON b.RowKey = l.RowKey
@@ -1791,18 +1790,88 @@ BEGIN
     DECLARE @existingDiffs INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationDiff WHERE VerificationId = @VerificationId);
     DECLARE @remainingCap INT = CASE WHEN 500 - @existingDiffs > 0 THEN 500 - @existingDiffs ELSE 0 END;
 
+    IF OBJECT_ID('tempdb..#InsertedDiffs') IS NOT NULL DROP TABLE #InsertedDiffs;
+    CREATE TABLE #InsertedDiffs
+    (
+        Nim1 CHAR(9) NOT NULL,
+        RowKey NVARCHAR(250) NOT NULL,
+        DiffType VARCHAR(25) NOT NULL,
+        LiveRowHash CHAR(64) NULL,
+        BackupRowHash CHAR(64) NULL,
+        LivePreviewJson NVARCHAR(MAX) NULL,
+        BackupPreviewJson NVARCHAR(MAX) NULL
+    );
+
     IF @remainingCap > 0
     BEGIN
+        INSERT #InsertedDiffs(Nim1, RowKey, DiffType, LiveRowHash, BackupRowHash, BackupPreviewJson)
+        SELECT TOP(@remainingCap)
+            Nim1, RowKey, DiffType, LiveRowHash, BackupRowHash, BackupPreviewJson
+        FROM @diffs
+        ORDER BY Nim1, RowKey;
+
+        IF EXISTS(SELECT 1 FROM #InsertedDiffs WHERE DiffType IN ('MISSING_IN_BACKUP','CONTENT_MISMATCH'))
+        BEGIN
+            IF OBJECT_ID('tempdb..#DiffLiveNims') IS NOT NULL DROP TABLE #DiffLiveNims;
+            CREATE TABLE #DiffLiveNims (Nim1 CHAR(9) NOT NULL PRIMARY KEY);
+            INSERT #DiffLiveNims(Nim1)
+            SELECT DISTINCT Nim1 FROM #InsertedDiffs WHERE DiffType IN ('MISSING_IN_BACKUP','CONTENT_MISMATCH');
+
+            IF OBJECT_ID('tempdb..#LiveDiffPreviews') IS NOT NULL DROP TABLE #LiveDiffPreviews;
+            CREATE TABLE #LiveDiffPreviews (RowKey NVARCHAR(250) NOT NULL, PreviewJson NVARCHAR(MAX) NULL);
+
+            DECLARE @prevSql NVARCHAR(MAX);
+            IF @cleanTable = 'tbio01'
+            BEGIN
+                SET @prevSql = N'
+                    ;WITH Scoped AS (
+                        SELECT
+                            CONVERT(NVARCHAR(240), ' + @keyExpr + N') AS BaseKey,
+                            LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N'), 2)) AS RowHash,
+                            (SELECT ' + @prevExpr + N' FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+                        FROM #DiffLiveNims dn
+                        JOIN dbo.tbio01 src ON src.nim1 = dn.Nim1
+                    )
+                    INSERT #LiveDiffPreviews(RowKey, PreviewJson)
+                    SELECT LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N''#'' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'''' END, 250),
+                           PreviewJson
+                    FROM Scoped;';
+            END
+            ELSE
+            BEGIN
+                SET @prevSql = N'
+                    ;WITH Scoped AS (
+                        SELECT
+                            CONVERT(NVARCHAR(240), ' + @keyExpr + N') AS BaseKey,
+                            LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N'), 2)) AS RowHash,
+                            (SELECT ' + @prevExpr + N' FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+                        FROM dbo.' + QUOTENAME(@cleanTable) + N' src
+                        JOIN #DiffLiveNims dn ON dn.Nim1 = src.nim1
+                        WHERE src.th_akdk = @ta
+                    )
+                    INSERT #LiveDiffPreviews(RowKey, PreviewJson)
+                    SELECT LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N''#'' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'''' END, 250),
+                           PreviewJson
+                    FROM Scoped;';
+            END;
+            EXEC sys.sp_executesql @prevSql, N'@ta CHAR(5)', @ta = @ThAkdk;
+
+            UPDATE id
+            SET id.LivePreviewJson = lp.PreviewJson
+            FROM #InsertedDiffs id
+            JOIN #LiveDiffPreviews lp ON lp.RowKey = id.RowKey
+            WHERE id.DiffType IN ('MISSING_IN_BACKUP','CONTENT_MISMATCH');
+        END;
+
         INSERT dbo.BackupContentVerificationDiff
         (
             VerificationId, ThAkdk, TableName, Nim1, RowKey, DiffType,
             LiveRowHash, BackupRowHash, LivePreviewJson, BackupPreviewJson
         )
-        SELECT TOP(@remainingCap)
+        SELECT
             @VerificationId, @ThAkdk, @cleanTable, Nim1, RowKey, DiffType,
             LiveRowHash, BackupRowHash, LivePreviewJson, BackupPreviewJson
-        FROM @diffs
-        ORDER BY Nim1, RowKey;
+        FROM #InsertedDiffs;
     END;
 
     DECLARE @batchDiffs INT = (SELECT COUNT(*) FROM @diffs);
@@ -1826,7 +1895,60 @@ BEGIN
     WHERE VerificationId = @VerificationId;
 
     DECLARE @storedTotalDiffs INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationDiff WHERE VerificationId = @VerificationId);
-    SELECT @batchDiffs AS DiffRows, @missing AS MissingInBackup, @extra AS ExtraInBackup, @modified AS ContentMismatch, @storedTotalDiffs AS StoredTotalDiffs;
+    DECLARE @needPreviewKeysJson NVARCHAR(MAX) = ISNULL((
+        SELECT RTRIM(Nim1) AS nim1, RowKey AS rowKey
+        FROM #InsertedDiffs
+        WHERE DiffType IN ('EXTRA_IN_BACKUP', 'CONTENT_MISMATCH') AND BackupPreviewJson IS NULL
+        FOR JSON PATH
+    ), N'[]');
+    SELECT @batchDiffs AS DiffRows, @missing AS MissingInBackup, @extra AS ExtraInBackup, @modified AS ContentMismatch, @storedTotalDiffs AS StoredTotalDiffs, @needPreviewKeysJson AS NeedPreviewKeysJson;
+END;
+GO
+
+/* 11b. Lampirkan PreviewJson sisi Backup hanya untuk baris diff yang tersimpan */
+CREATE OR ALTER PROCEDURE dbo.sp_AgentAttachBackupPreviews
+    @ApiKey NVARCHAR(256),
+    @VerificationId UNIQUEIDENTIFIER,
+    @ThAkdk CHAR(5),
+    @TableName VARCHAR(30),
+    @PreviewsJson NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISJSON(@PreviewsJson) <> 1
+        THROW 51309, 'Payload preview baris verifikasi tidak valid.', 1;
+
+    DECLARE @agent UNIQUEIDENTIFIER;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1 AND ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Token agent tidak valid.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.BackupContentVerificationJob WHERE VerificationId = @VerificationId AND AgentId = @agent)
+        THROW 51306, 'VerificationId tidak ditemukan.', 1;
+
+    DECLARE @cleanTable VARCHAR(30) = LOWER(LTRIM(RTRIM(@TableName)));
+    IF @cleanTable NOT IN ('tbio01','treg','tkrs06','t_absensi14') THROW 51301, 'Nama tabel tidak valid.', 1;
+
+    DECLARE @previews TABLE (RowKey NVARCHAR(250) NOT NULL PRIMARY KEY, PreviewJson NVARCHAR(MAX) NULL);
+    INSERT @previews(RowKey, PreviewJson)
+    SELECT
+        CONVERT(NVARCHAR(250), JSON_VALUE([value], '$.rowKey')),
+        JSON_QUERY([value], '$.preview')
+    FROM OPENJSON(@PreviewsJson);
+
+    UPDATE d
+    SET d.BackupPreviewJson = p.PreviewJson
+    FROM dbo.BackupContentVerificationDiff d
+    JOIN @previews p ON p.RowKey = d.RowKey
+    WHERE d.VerificationId = @VerificationId
+      AND d.ThAkdk = @ThAkdk
+      AND d.TableName = @cleanTable;
+
+    DECLARE @updated INT = @@ROWCOUNT;
+    UPDATE dbo.BackupContentVerificationJob
+    SET LeaseExpiresAt = DATEADD(MINUTE, 30, SYSDATETIME())
+    WHERE VerificationId = @VerificationId;
+
+    SELECT @updated AS UpdatedPreviews;
 END;
 GO
 
@@ -2167,6 +2289,7 @@ GRANT EXECUTE ON dbo.sp_AgentClaimContentVerification TO [IIS APPPOOL\DefaultApp
 GRANT EXECUTE ON dbo.sp_AgentComparePeriodDigests TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_AgentCompareBucketDigests TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_AgentCompareBucketRows TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_AgentAttachBackupPreviews TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_AgentCompleteContentVerification TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_FlushContentVerificationInventory TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_CancelContentVerification TO [IIS APPPOOL\DefaultAppPool];
@@ -2206,7 +2329,7 @@ INSERT @RequiredObjects(ObjectName,ObjectType) VALUES
  ('BackupContentVerificationJob','U'),('BackupContentVerificationPeriod','U'),('BackupContentVerificationDiff','U'),
  ('sp_GetCanonicalTableMetadata','P'),('sp_ComputeLivePeriodDigests','P'),('sp_RequestContentVerification','P'),
  ('sp_AgentClaimContentVerification','P'),('sp_AgentComparePeriodDigests','P'),('sp_AgentCompareBucketDigests','P'),
- ('sp_AgentCompareBucketRows','P'),('sp_AgentCompleteContentVerification','P'),
+ ('sp_AgentCompareBucketRows','P'),('sp_AgentAttachBackupPreviews','P'),('sp_AgentCompleteContentVerification','P'),
  ('sp_CancelContentVerification','P'),('sp_AgentUpdateContentVerificationProgress','P'),('sp_ExpireStaleContentVerification','P'),
  ('BackupJobConfiguration','U'),('sp_SaveBackupJobConfiguration','P');
 

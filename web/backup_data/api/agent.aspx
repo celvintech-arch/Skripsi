@@ -54,7 +54,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
             If context.Request.ContentLength > 104857600 Then WriteJson(context, 413, New With {.ok = False, .message = "Payload melebihi batas 100 MB."}) : Return
             
             Dim action = If(context.Request.QueryString("action"), "").Trim().ToLowerInvariant()
-            If Array.IndexOf(New String() {"heartbeat", "schema", "claim", "backupbatch", "backupconfirm", "backupmetrics", "restorepush", "restorecomplete", "exportconfirm", "inventory", "jobprogress", "jobfail", "lookupclaim", "lookupcomplete", "sourcecheck", "verifyclaim", "verifyprogress", "verifydigests", "verifybuckets", "verifyrows", "verifycomplete"}, action) < 0 Then
+            If Array.IndexOf(New String() {"heartbeat", "schema", "claim", "backupbatch", "backupconfirm", "backupmetrics", "restorepush", "restorecomplete", "exportconfirm", "inventory", "jobprogress", "jobfail", "lookupclaim", "lookupcomplete", "sourcecheck", "verifyclaim", "verifyprogress", "verifydigests", "verifybuckets", "verifyrows", "verifypreviews", "verifycomplete"}, action) < 0 Then
                 WriteJson(context, 404, New With {.ok = False, .message = "Endpoint tidak tersedia."}) : Return
             End If
             
@@ -99,6 +99,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
      Case "verifydigests" : WriteJson(context,200,ComparePeriodDigests(cn,apiKey,body))
      Case "verifybuckets" : WriteJson(context,200,CompareBucketDigests(cn,apiKey,body))
      Case "verifyrows" : WriteJson(context,200,CompareBucketRows(cn,apiKey,body))
+     Case "verifypreviews" : WriteJson(context,200,AttachContentVerificationPreviews(cn,apiKey,body))
      Case "verifycomplete" : WriteJson(context,200,CompleteContentVerification(cn,apiKey,body))
     End Select
    End Using
@@ -772,7 +773,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
    End Using
   End Using
   If includeMeta Then
-   Return New With {.ok=True,.hasJob=False,.bucketCount=32,.tables=New String(){"tbio01","treg","tkrs06","t_absensi14"},.meta=GetCanonicalHashMetadata(cn)}
+   Return New With {.ok=True,.hasJob=False,.bucketCount=128,.tables=New String(){"tbio01","treg","tkrs06","t_absensi14"},.meta=GetCanonicalHashMetadata(cn)}
   End If
   Return New With {.ok=True,.hasJob=False}
  End Function
@@ -860,7 +861,12 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
     Using rd=cmd.ExecuteReader()
      If rd.Read() Then
       Dim storedTotal As Integer=DbIntOptional(rd,"StoredTotalDiffs")
-      Return New With {.ok=True,.diffRows=Convert.ToInt32(rd("DiffRows")),.missingInBackup=Convert.ToInt32(rd("MissingInBackup")),.extraInBackup=Convert.ToInt32(rd("ExtraInBackup")),.contentMismatch=Convert.ToInt32(rd("ContentMismatch")),.storedTotalDiffs=storedTotal,.diffCapReached=(storedTotal>=500)}
+      Dim needRaw As String=DbTextOptional(rd,"NeedPreviewKeysJson")
+      Dim needKeys As Object=New Object(){}
+      If Not String.IsNullOrWhiteSpace(needRaw) AndAlso needRaw<>"[]" Then
+       Try : needKeys=CreateJsonSerializer().DeserializeObject(needRaw) : Catch : End Try
+      End If
+      Return New With {.ok=True,.diffRows=Convert.ToInt32(rd("DiffRows")),.missingInBackup=Convert.ToInt32(rd("MissingInBackup")),.extraInBackup=Convert.ToInt32(rd("ExtraInBackup")),.contentMismatch=Convert.ToInt32(rd("ContentMismatch")),.storedTotalDiffs=storedTotal,.diffCapReached=(storedTotal>=500),.needPreviewKeys=needKeys}
      End If
     End Using
   End Using
@@ -905,8 +911,39 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
   Return New With {.ok=True,.verificationId=vId.ToString()}
  End Function
 
+ Private Function AttachContentVerificationPreviews(cn As SqlConnection,apiKey As String,body As Dictionary(Of String,Object)) As Object
+  Dim vId As Guid : If Not Guid.TryParse(GetValue(body,"verificationId"),vId) Then Throw New HttpException(400,"VerificationId tidak valid.")
+  Dim thAkdk=GetValue(body,"thAkdk").Trim()
+  If Not IsAcademicPeriod(thAkdk) Then Throw New HttpException(400,"Tahun Akademik tidak valid.")
+  Dim tableName=GetValue(body,"tableName").Trim().ToLowerInvariant()
+  If Not body.ContainsKey("previews") Then Throw New HttpException(400,"Payload preview tidak tersedia.")
+  Using cmd As New SqlCommand("dbo.sp_AgentAttachBackupPreviews",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.CommandTimeout=120
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   cmd.Parameters.Add("@VerificationId",SqlDbType.UniqueIdentifier).Value=vId
+   cmd.Parameters.Add("@ThAkdk",SqlDbType.Char,5).Value=thAkdk
+   cmd.Parameters.Add("@TableName",SqlDbType.VarChar,30).Value=tableName
+   cmd.Parameters.Add("@PreviewsJson",SqlDbType.NVarChar,-1).Value=CreateJsonSerializer().Serialize(body("previews"))
+   Using rd=cmd.ExecuteReader()
+    If rd.Read() Then
+     Return New With {.ok=True,.updatedPreviews=Convert.ToInt32(rd("UpdatedPreviews"))}
+    End If
+   End Using
+  End Using
+  Return New With {.ok=True,.updatedPreviews=0}
+ End Function
+
  Private Function DbText(rd As SqlDataReader,name As String) As String
   Dim ordinal=rd.GetOrdinal(name) : Return If(rd.IsDBNull(ordinal),"",rd.GetValue(ordinal).ToString().Trim())
+ End Function
+ Private Function DbTextOptional(rd As SqlDataReader,name As String) As String
+  Try
+   Dim ordinal=rd.GetOrdinal(name)
+   Return If(rd.IsDBNull(ordinal),"",rd.GetValue(ordinal).ToString().Trim())
+  Catch ex As IndexOutOfRangeException
+   Return ""
+  End Try
  End Function
  Private Function DbIntOptional(rd As SqlDataReader,name As String) As Integer
   Try
