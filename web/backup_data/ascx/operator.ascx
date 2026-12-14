@@ -125,6 +125,7 @@ End Function
  <div class="backup-page-header">
   <span class="backup-page-eyebrow">Administrasi</span>
   <h1>Kelola Pengguna</h1>
+  <p>Daftarkan ID pengguna Lintar, ubah peran akses antara Staf dan Manager, serta aktifkan atau nonaktifkan hak akses modul Backup Data.</p>
  </div>
  <asp:Literal ID="litOperatorAlert" runat="server" />
  <div class="access-summary" role="note">

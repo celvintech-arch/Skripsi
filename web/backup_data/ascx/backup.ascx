@@ -16,8 +16,6 @@ pencadangan manual per Tahun Akademik (single period maupun rentang periode).
     Protected CurrentBackupSection As String = "otomatis"
     ' Status kesiapan layanan agen database cadangan
     Protected BackupServiceReady As Boolean = False
-    ' Status apakah form pengaturan jadwal sedang dibuka
-    Protected AutomaticSettingsOpen As Boolean = False
     Private CurrentBackupService As BackupServiceState
 
     ' Mengambil nama agen sekunder yang terhubung
@@ -40,9 +38,8 @@ End Property
         Response.Cache.SetNoStore()
         Response.Cache.SetExpires(DateTime.UtcNow.AddYears(-1))
         
-        Dim requested = If(Request.QueryString("section"), "").Trim().ToLowerInvariant()
+        Dim requested = ResolveSectionName(If(Request.QueryString("section"), "").Trim().ToLowerInvariant())
         If requested = "tahun" Then CurrentBackupSection = requested
-        AutomaticSettingsOpen = IsPostBack AndAlso CurrentBackupSection = "otomatis"
         
         ' Periksa kesehatan agen sekunder (apakah database backup siap menerima instruksi)
         LoadBackupServiceStatus()
@@ -207,17 +204,31 @@ Private Sub Summary(onOff As Boolean, nextRun As Nullable(Of DateTime))
 End Sub
 
     Protected Sub btnSimpanJadwal_Click(sender As Object, e As EventArgs)
+        ' Saat menyimpan konfigurasi jadwal, backup otomatis langsung diaktifkan (ON)
+        hdnJobActive.Value = "1"
+        chkJobToggleJS.Checked = True
+        SaveScheduleConfiguration(True)
+    End Sub
+
+    ' Menonaktifkan jadwal otomatis
+    Protected Sub btnDisableSchedule_Click(sender As Object, e As EventArgs)
+        hdnJobActive.Value = "0"
+        chkJobToggleJS.Checked = False
+        SaveScheduleConfiguration(False)
+    End Sub
+
+    Private Sub SaveScheduleConfiguration(isEnabled As Boolean)
         Dim savedSuccessfully As Boolean = False
         Try
             ValidateSelectedSourceDatabase(ddlSourceDatabaseSchedule.SelectedValue)
             If ddlBatasThAkdk.SelectedValue = "" Then Throw New ApplicationException("Pilih Tahun Akademik.")
             Dim selectedTableCsv = SelectedTables(cblScheduleTables, True)
-            
+
             Using cmd As New SqlCommand("dbo.sp_SaveBackupJobConfiguration", cnsr)
                 Dim nowTime As DateTime = DateTime.Now
                 Dim scheduledTime As TimeSpan = If(ddlJamEksekusi.SelectedValue = "NEXT_1_MINUTE", nowTime.AddMinutes(1).TimeOfDay, TimeSpan.Parse(ddlJamEksekusi.SelectedValue))
                 cmd.CommandType = CommandType.StoredProcedure
-                cmd.Parameters.Add("@IsEnabled", SqlDbType.Bit).Value = (hdnJobActive.Value = "1")
+                cmd.Parameters.Add("@IsEnabled", SqlDbType.Bit).Value = isEnabled
                 cmd.Parameters.Add("@Frequency", SqlDbType.VarChar, 10).Value = ddlFrekuensi.SelectedValue
                 cmd.Parameters.Add("@ExecutionTime", SqlDbType.Time).Value = scheduledTime
                 cmd.Parameters.Add("@CutoffThAkdk", SqlDbType.Char, 5).Value = ddlBatasThAkdk.SelectedValue
@@ -233,20 +244,13 @@ End Sub
         Finally
             tutupsr()
         End Try
-        
+
         If savedSuccessfully Then
-            Response.Redirect("index.aspx?tab=dashboard", False)
+            Response.Redirect(GetTabUrl("dashboard"), False)
             Context.ApplicationInstance.CompleteRequest()
             Return
         End If
         LoadConfig()
-    End Sub
-
-    ' Menonaktifkan jadwal otomatis
-    Protected Sub btnDisableSchedule_Click(sender As Object, e As EventArgs)
-        hdnJobActive.Value = "0"
-        chkJobToggleJS.Checked = False
-        btnSimpanJadwal_Click(sender, e)
     End Sub
 
     ' =========================================================================================
@@ -286,9 +290,9 @@ End Sub
             tutupsr()
         End Try
         
-        ' Alihkan ke Dashboard dan arahkan pandangan ke panel proses aktif dengan efek sorotan
+        ' Alihkan ke Riwayat dan arahkan pandangan ke panel proses aktif dengan efek sorotan
         If requestAccepted Then
-            Response.Redirect("index.aspx?tab=dashboard&ref=backup", False)
+            Response.Redirect(GetTabUrl("riwayat", "active", "ref=backup"), False)
             Context.ApplicationInstance.CompleteRequest()
             Return
         End If
@@ -346,7 +350,6 @@ End Sub
         var $hdn = $("#<%= hdnJobActive.ClientID %>");
 
         if (chk.checked) {
-            $("#pnlAutomaticSettings").collapse("show");
             $form.show();
             $badge.removeClass("label-default label-danger").addClass("label-success").text("ON");
             $hdn.val("1");
@@ -399,18 +402,19 @@ End Sub
     <div class="backup-page-header">
         <span class="backup-page-eyebrow">Operasional</span>
         <h1>Backup Data</h1>
+        <p>Atur jadwal backup otomatis berkala atau jalankan backup manual berdasarkan Tahun Akademik dan tabel yang dipilih tanpa menghapus data aktif.</p>
     </div>
     <asp:Literal ID="litBackupServiceStatus" runat="server" />
 
     <!-- NAVIGASI BACKUP OTOMATIS DAN BACKUP TAHUN AKADEMIK -->
     <ul class="nav nav-tabs backup-u-064">
         <li class="<%= If(CurrentBackupSection="otomatis","active","") %>" id="tabSubOtomatis">
-            <a href="index.aspx?tab=backup&amp;section=otomatis">
+            <a href="<%= GetTabUrl("backup", "otomatis") %>">
                 <i class="fa fa-clock-o me-1"></i> Backup Otomatis
             </a>
         </li>
         <li class="<%= If(CurrentBackupSection="tahun","active","") %>" id="tabSubManual">
-            <a href="index.aspx?tab=backup&amp;section=tahun">
+            <a href="<%= GetTabUrl("backup", "tahun") %>">
                 <i class="fa fa-calendar me-1"></i> Backup Tahun Akademik
             </a>
         </li>
@@ -441,12 +445,10 @@ End Sub
                 </div>
             </div>
 
-            <!-- PANEL CONFIG PENJADWALAN OTOMATIS WITH CLIENT-SIDE SLIDE ANIMATION -->
+            <!-- PANEL CONFIG PENJADWALAN OTOMATIS -->
             <div class="panel panel-default backup-u-012">
                 <div class="panel-heading backup-u-006">
-                    <a class="backup-collapse-toggle<%= If(AutomaticSettingsOpen,""," collapsed") %>" data-toggle="collapse" href="#pnlAutomaticSettings" aria-expanded="<%= If(AutomaticSettingsOpen,"true","false") %>" aria-controls="pnlAutomaticSettings">
-                        <i class="fa fa-clock-o text-primary backup-u-067"></i> Pengaturan Backup Otomatis <span class="backup-collapse-hint"><%= If(AutomaticSettingsOpen,"Tutup pengaturan","Buka pengaturan") %> <i class="fa fa-chevron-down"></i></span>
-                    </a>
+                    <span><i class="fa fa-clock-o text-primary backup-u-067"></i> Pengaturan Backup Otomatis</span>
 
                     <div class="backup-u-025">
                         <div class="switch-toggle">
@@ -459,10 +461,8 @@ End Sub
                     </div>
                 </div>
 
-                <div id="pnlAutomaticSettings" class="panel-collapse collapse<%= If(AutomaticSettingsOpen," in","") %>">
                 <div id="pnlScheduleFormContainer" class="panel-body backup-u-072">
                     <asp:Literal ID="litAlertSchedule" runat="server" />
-                            <p class="backup-mode-help"><i class="fa fa-info-circle"></i>Gunakan menu ini untuk menjalankan backup berkala secara otomatis sesuai jadwal, Tahun Akademik, dan tabel yang dipilih.</p>
 
                     <div class="row">
                         <div class="col-md-12">
@@ -528,7 +528,6 @@ End Sub
                         <asp:Button ID="btnSimpanJadwal" runat="server" Text="Simpan Pengaturan" CssClass="btn btn-success btn-lg backup-u-048" aria-label="Simpan pengaturan jadwal backup otomatis" OnClick="btnSimpanJadwal_Click" />
                     </div>
                 </div>
-                </div>
             </div>
         </div>
 
@@ -542,7 +541,7 @@ End Sub
                 <div class="panel-body backup-u-072">
                     <asp:Literal ID="litAlertBackup" runat="server" />
                     <!-- ALUR PENYIMPANAN DATA BACKUP -->
-                    <div class="panel panel-default" style="border-left: 4px solid #15803d; background: #f8fafc; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
+                    <div class="panel panel-default" style="border-left: 4px solid #A01626; background: #f8fafc; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
                         <div class="panel-body" style="padding: 14px 18px;">
                             <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;">
                                 <div style="flex: 1; min-width: 180px;">
@@ -554,15 +553,15 @@ End Sub
                                     </div>
                                 </div>
                                 <div style="text-align: center; padding: 0 24px;">
-                                    <div style="color: #15803d; font-size: 24px; line-height: 1;">
+                                    <div style="color: #A01626; font-size: 24px; line-height: 1;">
                                         <i class="fa fa-arrow-right"></i>
                                     </div>
                                 </div>
                                 <div style="flex: 1; min-width: 180px;">
                                     <div style="font-size: 11px; font-weight: 600; text-transform: uppercase; color: #64748b; letter-spacing: 0.5px;">
-                                        <i class="fa fa-laptop text-success"></i> Tujuan Backup
+                                        <i class="fa fa-laptop" style="color: #A01626;"></i> Tujuan Backup
                                     </div>
-                                    <div style="font-size: 16px; font-weight: bold; color: #15803d; margin-top: 3px;">
+                                    <div style="font-size: 16px; font-weight: bold; color: #A01626; margin-top: 3px;">
                                         Laptop Backup
                                     </div>
                                 </div>

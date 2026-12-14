@@ -24,37 +24,16 @@
         Session("backup_nav_role") = GetBackupAccessRole()
         CurrentTab = "dashboard"
 
-        ' 2. Baca Parameter Tab dari URL:
+        ' 2. Baca & Dekripsi Parameter Tab dari URL (Mendukung Hash Kriptografis):
         Dim requestedTab As String = Request.QueryString("tab")
-        If Not String.IsNullOrWhiteSpace(requestedTab) Then
-            CurrentTab = requestedTab.Trim().ToLowerInvariant()
-        End If
+        If String.IsNullOrWhiteSpace(requestedTab) Then requestedTab = Request.QueryString("t")
+        CurrentTab = ResolveTabName(requestedTab)
 
-        ' 3. Normalisasi Nama Tab (Mendukung Alias Bahasa Indonesia & Inggris):
-        Select Case CurrentTab
-            Case "dashboard", "statistik", "benchmark"
-                CurrentTab = "dashboard"
-            Case "summary", "summary-report", "laporan"
-                CurrentTab = "summary"
-            Case "backup"
-                CurrentTab = "backup"
-            Case "pemulihan", "restore"
-                CurrentTab = "pemulihan"
-            Case "riwayat", "history"
-                CurrentTab = "riwayat"
-            Case "operator", "operators"
-                CurrentTab = "operator"
-            Case "ekspor", "export"
-                CurrentTab = "ekspor"
-            Case Else
-                CurrentTab = "dashboard"
-        End Select
-
-        ' 4. Penegakan Kebijakan Peran (Role-Based Access Control):
+        ' 3. Penegakan Kebijakan Peran (Role-Based Access Control):
         ' Pengguna dengan peran 'Manager' hanya diizinkan membuka Dashboard dan Laporan Ringkasan.
         ' Jika mencoba membuka tab operasional (backup/restore/export/operator), alihkan ke dashboard.
         If IsManagerView AndAlso CurrentTab <> "dashboard" AndAlso CurrentTab <> "summary" Then
-            Response.Redirect("index.aspx?tab=dashboard&access=denied")
+            Response.Redirect(GetTabUrl("dashboard", "", "access=denied"))
             Return
         End If
 

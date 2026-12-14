@@ -53,7 +53,7 @@ bahwa arsip fisik dapat digunakan untuk pemulihan bencana (disaster recovery).
         End Try
         
         If success Then
-            Response.Redirect("index.aspx?tab=dashboard&ref=export", False)
+            Response.Redirect(GetTabUrl("riwayat", "active", "ref=export"), False)
             Context.ApplicationInstance.CompleteRequest()
             Return
         End If
@@ -77,7 +77,7 @@ Private Sub LoadExports()
    litLastExportVerification.Text=Server.HtmlEncode(If(detail.IndexOf("RESTORE VERIFYONLY berhasil",StringComparison.OrdinalIgnoreCase)>=0,"Terverifikasi",If(status="SUCCESS","Belum tersedia",StatusText(status))))
    litLastExportCompleted.Text=If(latest.IsNull("CompletedAt"),"Belum selesai",Convert.ToDateTime(latest("CompletedAt")).ToString("dd MMM yyyy HH:mm"))
   End If
-  If data.Select("Status='WAITING' OR Status='CLAIMED' OR Status='TRANSFERRING'").Length>0 Then litExportRefresh.Text="<script>window.setTimeout(function(){sessionStorage.setItem('export_scroll_pos', window.scrollY||window.pageYOffset);window.location.replace('index.aspx?tab=ekspor&poll='+Date.now());},4000);</" & "script>"
+  If data.Select("Status='WAITING' OR Status='CLAIMED' OR Status='TRANSFERRING'").Length>0 Then litExportRefresh.Text="<script>window.setTimeout(function(){sessionStorage.setItem('export_scroll_pos', window.scrollY||window.pageYOffset);window.location.replace('" & GetTabUrl("ekspor") & "&poll='+Date.now());},4000);</" & "script>"
  Catch ex As Exception
   ShowAlert("danger","Gagal memuat riwayat ekspor",BackupErrorMessage(ex))
  Finally:tutupsr():End Try
@@ -108,6 +108,7 @@ End Sub
  <div class="backup-page-header">
   <span class="backup-page-eyebrow">Operasional</span>
   <h1>Ekspor Database</h1>
+  <p>Buat file arsip database berformat .bak dari Database Backup dan pantau status verifikasi hasil ekspor terakhir.</p>
  </div>
  <asp:Literal ID="litExportAlert" runat="server" />
  <div class="panel panel-default export-action-panel">
@@ -122,7 +123,7 @@ End Sub
    </div>
    <div class="export-action-buttons">
     <asp:Button ID="btnCreateExport" runat="server" Text="Buat File .BAK" CssClass="btn btn-primary" OnClick="btnCreateExport_Click" OnClientClick="return backupConfirm(this,'Buat file .bak dari Database Backup sekarang?',{title:'Konfirmasi ekspor database',confirmText:'Ya, buat file .BAK',confirmColor:'#A01626'});" />
-    <a class="btn btn-default" href="index.aspx?tab=riwayat&amp;operation=EXPORT"><i class="fa fa-history"></i> Lihat Riwayat Ekspor</a>
+    <a class="btn btn-default" href="<%= GetTabUrl("riwayat", "", "operation=EXPORT") %>"><i class="fa fa-history"></i> Lihat Riwayat Ekspor</a>
    </div>
   </div>
  </div>

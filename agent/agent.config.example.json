@@ -1,0 +1,5 @@
+{
+  "ApiBaseUrl": "http://localhost/backup_data/api/agent.aspx",
+  "ApiKey": "A9zK2mP7vX1qR8wT4bY6uC3fJ8kL5nM0",
+  "LocalSqlConnection": "Server=localhost;Database=dec_dummy_backup;Integrated Security=True;TrustServerCertificate=True;"
+}

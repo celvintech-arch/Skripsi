@@ -242,13 +242,7 @@ Protected Sub gvReportJobs_PageIndexChanging(sender As Object, e As GridViewPage
 End Sub
 
 Private Function GetInventorySummary() As DataTable
- Dim data As New DataTable()
- Dim sql="SELECT p.ThAkdk,p.StudentCount BackupStudents,ISNULL(p.LiveStudentCount,0) LiveStudentCount,p.LatestStudentCount,ISNULL(p.VerificationStatus,'UNVERIFIED') VerificationStatus,p.VerifiedAt,p.UpdatedAt FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND (@ThAkdk='' OR p.ThAkdk=@ThAkdk) ORDER BY p.ThAkdk DESC"
- Using cmd As New SqlCommand(sql,cnsr)
-  cmd.Parameters.Add("@ThAkdk",SqlDbType.Char,5).Value=ddlAcademicPeriod.SelectedValue
-  Using ad As New SqlDataAdapter(cmd):ad.Fill(data):End Using
- End Using
- Return data
+ Return GetInventorySummaryData(ddlAcademicPeriod.SelectedValue)
 End Function
 
 Private Sub LoadInventorySummary()
@@ -321,6 +315,7 @@ End Function
   <div>
    <span class="backup-page-eyebrow">Pemantauan</span>
    <h1>Laporan</h1>
+   <p>Tinjau rekapitulasi proses backup dan inventaris data per Tahun Akademik sesuai rentang tanggal dan filter yang dipilih, atau ekspor ke PDF.</p>
   </div>
   <span class="backup-page-period">Periode: <strong><asp:Literal ID="litReportPeriod" runat="server" /></strong></span>
  </div>
@@ -358,13 +353,14 @@ End Function
   <div class="panel-heading backup-u-043"><span><i class="fa fa-list"></i> Detail Proses</span><asp:Label ID="lblResultCount" runat="server" CssClass="text-muted" /></div>
   <div class="table-responsive">
    <asp:GridView ID="gvReportJobs" runat="server" AutoGenerateColumns="false" CssClass="table table-striped table-hover" GridLines="None" EmptyDataText="Tidak ada proses pada filter yang dipilih."
-    AllowPaging="true" PageSize="5"
+    AllowPaging="true" PageSize="10"
     OnPageIndexChanging="gvReportJobs_PageIndexChanging"
     PagerSettings-Mode="NumericFirstLast"
-    PagerSettings-FirstPageText="Awal"
-    PagerSettings-LastPageText="Akhir"
+    PagerSettings-FirstPageText="«"
+    PagerSettings-LastPageText="»"
+    PagerSettings-PageButtonCount="5"
     PagerStyle-CssClass="customPager"
-    PagerStyle-HorizontalAlign="Center">
+    PagerStyle-HorizontalAlign="Left">
     <Columns>
      <asp:BoundField DataField="CreatedAt" HeaderText="Dibuat" DataFormatString="{0:dd MMM yyyy HH:mm}" />
      <asp:BoundField DataField="OperationLabel" HeaderText="Operasi" />
@@ -383,7 +379,7 @@ End Function
   <div class="panel-heading backup-u-043">
    <span><i class="fa fa-calendar"></i> Inventaris Database Backup per Tahun Akademik (Audit Data)</span>
    <% If IsBackupStaff() Then %>
-   <a href="index.aspx?tab=dashboard" class="btn-header-action" style="min-height: 32px; height: 32px; padding: 5px 14px; font-size: 12px; font-weight: 600; color: #334155; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); display: inline-flex; align-items: center; gap: 7px; text-decoration: none;" title="Kelola sinkronisasi atau pemulihan data di Dashboard">
+   <a href="<%= GetTabUrl("dashboard") %>" class="btn-header-action" style="min-height: 32px; height: 32px; padding: 5px 14px; font-size: 12px; font-weight: 600; color: #334155; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); display: inline-flex; align-items: center; gap: 7px; text-decoration: none;" title="Kelola sinkronisasi atau pemulihan data di Dashboard">
     <i class="fa fa-sliders" style="font-size: 12px;"></i> <span>Kelola di Dashboard</span>
    </a>
    <% End If %>
@@ -394,9 +390,14 @@ End Function
      <asp:BoundField DataField="ThAkdk" HeaderText="Tahun Akademik" ItemStyle-Font-Bold="true" />
      <asp:BoundField DataField="BackupStudents" HeaderText="Mahasiswa pada Backup" DataFormatString="{0:N0}" ItemStyle-HorizontalAlign="Right" HeaderStyle-CssClass="text-right" />
      <asp:BoundField DataField="LiveStudentCount" HeaderText="Mahasiswa Data Aktif" DataFormatString="{0:N0}" ItemStyle-HorizontalAlign="Right" HeaderStyle-CssClass="text-right" />
-     <asp:TemplateField HeaderText="Status Verifikasi" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
+     <asp:TemplateField HeaderText="Verifikasi Jumlah" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
       <ItemTemplate>
        <%# VerificationBadge(Eval("VerificationStatus"), Eval("VerifiedAt")) %>
+      </ItemTemplate>
+     </asp:TemplateField>
+     <asp:TemplateField HeaderText="Verifikasi Isi (SHA-256)" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
+      <ItemTemplate>
+       <%# ContentVerificationBadge(Eval("ContentStatus"), Eval("ContentMismatchCount"), Eval("ContentVerifiedAt")) %>
       </ItemTemplate>
      </asp:TemplateField>
      <asp:BoundField DataField="UpdatedAt" HeaderText="Sinkronisasi Terakhir" DataFormatString="{0:dd MMM yyyy HH:mm:ss}" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center" />

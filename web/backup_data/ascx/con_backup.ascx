@@ -120,8 +120,8 @@ kesehatan agen background, sistem otorisasi peran (RBAC), dan fungsi pembantu (h
 
     ' Menerjemahkan pesan teknis/JSON dari agen menjadi pesan yang mudah dipahami pengguna
     Public Function BackupAgentMessageForDisplay(value As String) As String
-        If String.IsNullOrWhiteSpace(value) Then Return "Belum ada pesan dari agent."
-        If value.TrimStart().StartsWith("{") Then Return "Heartbeat dan statistik Database Backup berhasil diterima."
+        If String.IsNullOrWhiteSpace(value) Then Return ""
+        If value.TrimStart().StartsWith("{") Then Return ""
         Return value.Trim()
     End Function
 
@@ -236,7 +236,7 @@ kesehatan agen background, sistem otorisasi peran (RBAC), dan fungsi pembantu (h
     ' Wajib Staff: Jika Manager mencoba membuka halaman staf, alihkan ke dashboard
     Public Sub RequireBackupStaff()
         EnsureBackupAccess()
-        If Not IsBackupStaff() Then Response.Redirect("index.aspx?tab=dashboard&access=denied")
+        If Not IsBackupStaff() Then Response.Redirect(GetTabUrl("dashboard", "", "access=denied"))
     End Sub
 
     ' Wajib Report: Mengizinkan Staff dan Manager untuk membuka laporan ringkasan
@@ -308,6 +308,269 @@ kesehatan agen background, sistem otorisasi peran (RBAC), dan fungsi pembantu (h
             Case Else
                 Return "<span class='label label-default'" & tooltip & "><i class='fa fa-clock-o'></i> Belum Dicek</span>"
         End Select
+    End Function
+
+    ' Menghasilkan HTML badge status verifikasi isi baris (SHA-256 + Bucket/Merkle Digest)
+    Public Function ContentVerificationBadge(contentStatusObj As Object, mismatchCountObj As Object, contentVerifiedAtObj As Object) As String
+        Dim status As String = If(contentStatusObj Is Nothing OrElse IsDBNull(contentStatusObj), "UNVERIFIED", contentStatusObj.ToString().Trim().ToUpperInvariant())
+        Dim mismatchCount As Integer = If(mismatchCountObj Is Nothing OrElse IsDBNull(mismatchCountObj), 0, Convert.ToInt32(mismatchCountObj))
+        Dim tooltip As String = ""
+        If contentVerifiedAtObj IsNot Nothing AndAlso Not IsDBNull(contentVerifiedAtObj) Then
+            tooltip = " title='Verifikasi isi SHA-256: " & CDate(contentVerifiedAtObj).ToString("dd MMM yyyy HH:mm") & "'"
+        End If
+        Select Case status
+            Case "CONTENT_MATCH"
+                Return "<span class='label label-success'" & tooltip & "><i class='fa fa-check-square-o'></i> Isi Cocok (SHA-256)</span>"
+            Case "ARCHIVED"
+                Return "<span class='label label-info'" & tooltip & "><i class='fa fa-archive'></i> Terarsip</span>"
+            Case "CONTENT_MISMATCH"
+                Dim txt As String = If(mismatchCount > 0, mismatchCount.ToString("N0") & " Selisih Baris", "Isi Berbeda")
+                Return "<span class='label label-danger'" & tooltip & "><i class='fa fa-exclamation-circle'></i> " & txt & "</span>"
+            Case Else
+                Return "<span class='label label-default'" & tooltip & "><i class='fa fa-shield'></i> Isi Belum Dicek</span>"
+        End Select
+    End Function
+
+    ' Mengambil ringkasan inventaris per periode beserta kolom integritas isi SHA-256 (kompatibel sebelum & sesudah migrasi SQL)
+    Public Function GetInventorySummaryData(Optional thAkdkFilter As String = "") As DataTable
+        Dim data As New DataTable()
+        Dim hasFilter As Boolean = Not String.IsNullOrWhiteSpace(thAkdkFilter)
+        Dim whereExtra As String = If(hasFilter, " AND p.ThAkdk=@ThAkdk", "")
+        Dim sqlExtended As String = "SELECT p.ThAkdk, p.StudentCount AS BackupStudents, ISNULL(p.LiveStudentCount,0) AS LiveStudentCount, p.LatestStudentCount, ISNULL(p.VerificationStatus,'UNVERIFIED') AS VerificationStatus, p.VerifiedAt, p.UpdatedAt, ISNULL(p.ContentStatus,'UNVERIFIED') AS ContentStatus, ISNULL(p.ContentMismatchCount,0) AS ContentMismatchCount, p.ContentVerifiedAt, p.ContentDigest FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1" & whereExtra & " ORDER BY p.ThAkdk DESC"
+        Dim sqlLegacy As String = "SELECT p.ThAkdk, p.StudentCount AS BackupStudents, ISNULL(p.LiveStudentCount,0) AS LiveStudentCount, p.LatestStudentCount, ISNULL(p.VerificationStatus,'UNVERIFIED') AS VerificationStatus, p.VerifiedAt, p.UpdatedAt, 'UNVERIFIED' AS ContentStatus, 0 AS ContentMismatchCount, CAST(NULL AS DATETIME2(0)) AS ContentVerifiedAt, CAST(NULL AS CHAR(64)) AS ContentDigest FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1" & whereExtra & " ORDER BY p.ThAkdk DESC"
+
+        Using cn As New SqlConnection(connstringLive)
+            Try
+                Using cmd As New SqlCommand(sqlExtended, cn)
+                    If hasFilter Then cmd.Parameters.Add("@ThAkdk", SqlDbType.Char, 5).Value = thAkdkFilter.Trim()
+                    Using ad As New SqlDataAdapter(cmd)
+                        ad.Fill(data)
+                    End Using
+                End Using
+            Catch ex As SqlException
+                data.Clear()
+                Using cmd As New SqlCommand(sqlLegacy, cn)
+                    If hasFilter Then cmd.Parameters.Add("@ThAkdk", SqlDbType.Char, 5).Value = thAkdkFilter.Trim()
+                    Using ad As New SqlDataAdapter(cmd)
+                        ad.Fill(data)
+                    End Using
+                End Using
+            End Try
+        End Using
+        Return data
+    End Function
+
+    ' Mengambil status job verifikasi isi (SHA-256) terbaru untuk indikator UI & polling
+    Public Function GetLatestContentVerificationJob() As DataRow
+        Dim dt As New DataTable()
+        Try
+            Dim sql As String = "SELECT TOP(1) j.VerificationId, j.TargetThAkdk, j.Status, j.RequestedBy, j.MatchedTables, j.MismatchedTables, j.TotalDiffRows, j.ProgressMessage, j.ErrorMessage, j.CreatedAt, j.StartedAt, j.CompletedAt FROM dbo.BackupContentVerificationJob j JOIN dbo.BackupAgentNode a ON a.AgentId=j.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 ORDER BY j.CreatedAt DESC"
+            Using cn As New SqlConnection(connstringLive)
+                Using cmd As New SqlCommand(sql, cn)
+                    Using ad As New SqlDataAdapter(cmd)
+                        ad.Fill(dt)
+                    End Using
+                End Using
+            End Using
+            If dt.Rows.Count > 0 Then Return dt.Rows(0)
+        Catch ex As SqlException
+        End Try
+        Return Nothing
+    End Function
+
+    ' Mengambil ringkasan digest level-1 per tabel untuk satu periode (dari verifikasi terbaru pada periode tsb)
+    Public Function GetContentVerificationPeriodTables(thAkdk As String) As DataTable
+        Dim dt As New DataTable()
+        Try
+            Dim sql As String = ";WITH LatestPerTable AS (SELECT p.*, ROW_NUMBER() OVER(PARTITION BY p.TableName ORDER BY p.VerifiedAt DESC) AS rn FROM dbo.BackupContentVerificationPeriod p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND p.ThAkdk=@ThAkdk) SELECT VerificationId, ThAkdk, TableName, LiveRowCount, BackupRowCount, LiveDigest, BackupDigest, Status, MismatchRowCount, VerifiedAt FROM LatestPerTable WHERE rn=1 ORDER BY CASE TableName WHEN 'tbio01' THEN 1 WHEN 'treg' THEN 2 WHEN 'tkrs06' THEN 3 WHEN 't_absensi14' THEN 4 ELSE 5 END"
+            Using cn As New SqlConnection(connstringLive)
+                Using cmd As New SqlCommand(sql, cn)
+                    cmd.Parameters.Add("@ThAkdk", SqlDbType.Char, 5).Value = thAkdk.Trim()
+                    Using ad As New SqlDataAdapter(cmd)
+                        ad.Fill(dt)
+                    End Using
+                End Using
+            End Using
+        Catch ex As SqlException
+        End Try
+        Return dt
+    End Function
+
+    ' Mengambil daftar baris yang berbeda (level-3 Merkle diff) untuk suatu periode atau seluruh periode terbaru
+    Public Function GetContentVerificationDiffRows(Optional thAkdk As String = "", Optional maxRows As Integer = 200) As DataTable
+        Dim dt As New DataTable()
+        Try
+            Dim hasTa As Boolean = Not String.IsNullOrWhiteSpace(thAkdk)
+            Dim sql As String
+            If hasTa Then
+                sql = "SELECT TOP(" & maxRows & ") d.ThAkdk, d.TableName, RTRIM(d.Nim1) AS Nim1, d.RowKey, d.DiffType, d.LiveRowHash, d.BackupRowHash, d.LivePreviewJson, d.BackupPreviewJson, d.CreatedAt FROM dbo.BackupContentVerificationDiff d JOIN (SELECT TOP(1) p.VerificationId FROM dbo.BackupContentVerificationPeriod p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND p.ThAkdk=@ThAkdk ORDER BY p.VerifiedAt DESC) latest ON latest.VerificationId=d.VerificationId WHERE d.ThAkdk=@ThAkdk ORDER BY d.TableName, d.Nim1, d.RowKey"
+            Else
+                sql = "SELECT TOP(" & maxRows & ") d.ThAkdk, d.TableName, RTRIM(d.Nim1) AS Nim1, d.RowKey, d.DiffType, d.LiveRowHash, d.BackupRowHash, d.LivePreviewJson, d.BackupPreviewJson, d.CreatedAt FROM dbo.BackupContentVerificationDiff d JOIN (SELECT TOP(1) j.VerificationId FROM dbo.BackupContentVerificationJob j JOIN dbo.BackupAgentNode a ON a.AgentId=j.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND j.Status='SUCCESS' ORDER BY j.CompletedAt DESC) latest ON latest.VerificationId=d.VerificationId ORDER BY d.ThAkdk DESC, d.TableName, d.Nim1, d.RowKey"
+            End If
+            Using cn As New SqlConnection(connstringLive)
+                Using cmd As New SqlCommand(sql, cn)
+                    If hasTa Then cmd.Parameters.Add("@ThAkdk", SqlDbType.Char, 5).Value = thAkdk.Trim()
+                    Using ad As New SqlDataAdapter(cmd)
+                        ad.Fill(dt)
+                    End Using
+                End Using
+            End Using
+        Catch ex As SqlException
+        End Try
+        Return dt
+    End Function
+
+    Public Function DiffTypeBadge(diffTypeObj As Object) As String
+        Dim dt As String = If(diffTypeObj Is Nothing OrElse IsDBNull(diffTypeObj), "", diffTypeObj.ToString().Trim().ToUpperInvariant())
+        Select Case dt
+            Case "MISSING_IN_BACKUP"
+                Return "<span class='label label-warning'><i class='fa fa-minus-circle'></i> Hilang di Backup</span>"
+            Case "EXTRA_IN_BACKUP"
+                Return "<span class='label label-info'><i class='fa fa-plus-circle'></i> Ekstra di Backup</span>"
+            Case "CONTENT_MISMATCH"
+                Return "<span class='label label-danger'><i class='fa fa-pencil-square-o'></i> Isi Berbeda</span>"
+            Case Else
+                Return "<span class='label label-default'>" & Server.HtmlEncode(dt) & "</span>"
+        End Select
+    End Function
+
+    ' Membandingkan kolom-kolom JSON antara baris aktif dan baris backup agar operator langsung melihat kolom yang berubah
+    Public Function FormatPreviewDiffHtml(liveJsonObj As Object, backupJsonObj As Object, diffTypeObj As Object) As String
+        Dim liveJson As String = If(liveJsonObj Is Nothing OrElse IsDBNull(liveJsonObj), "", liveJsonObj.ToString().Trim())
+        Dim backupJson As String = If(backupJsonObj Is Nothing OrElse IsDBNull(backupJsonObj), "", backupJsonObj.ToString().Trim())
+        Dim diffType As String = If(diffTypeObj Is Nothing OrElse IsDBNull(diffTypeObj), "", diffTypeObj.ToString().Trim().ToUpperInvariant())
+        Dim ser As New System.Web.Script.Serialization.JavaScriptSerializer()
+        Dim liveMap As System.Collections.Generic.Dictionary(Of String, Object) = Nothing
+        Dim backupMap As System.Collections.Generic.Dictionary(Of String, Object) = Nothing
+        Try
+            If Not String.IsNullOrWhiteSpace(liveJson) Then liveMap = ser.Deserialize(Of System.Collections.Generic.Dictionary(Of String, Object))(liveJson)
+        Catch
+        End Try
+        Try
+            If Not String.IsNullOrWhiteSpace(backupJson) Then backupMap = ser.Deserialize(Of System.Collections.Generic.Dictionary(Of String, Object))(backupJson)
+        Catch
+        End Try
+
+        If diffType = "CONTENT_MISMATCH" AndAlso liveMap IsNot Nothing AndAlso backupMap IsNot Nothing Then
+            Dim changes As New System.Collections.Generic.List(Of String)()
+            Dim allKeys As New System.Collections.Generic.HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+            For Each k In liveMap.Keys : allKeys.Add(k) : Next
+            For Each k In backupMap.Keys : allKeys.Add(k) : Next
+            For Each k In allKeys
+                Dim lv As String = If(liveMap.ContainsKey(k) AndAlso liveMap(k) IsNot Nothing, Convert.ToString(liveMap(k)), "<NULL>")
+                Dim bv As String = If(backupMap.ContainsKey(k) AndAlso backupMap(k) IsNot Nothing, Convert.ToString(backupMap(k)), "<NULL>")
+                If Not String.Equals(lv, bv, StringComparison.Ordinal) Then
+                    changes.Add("<div style='margin-bottom:3px;'><strong>" & Server.HtmlEncode(k) & ":</strong> <span class='text-primary'>Aktif='" & Server.HtmlEncode(lv) & "'</span> &rarr; <span class='text-danger'>Backup='" & Server.HtmlEncode(bv) & "'</span></div>")
+                End If
+            Next
+            If changes.Count > 0 Then Return String.Join("", changes.ToArray())
+        End If
+
+        Dim sourceMap = If(liveMap IsNot Nothing, liveMap, backupMap)
+        If sourceMap IsNot Nothing AndAlso sourceMap.Count > 0 Then
+            Dim parts As New System.Collections.Generic.List(Of String)()
+            Dim idx As Integer = 0
+            For Each kvp In sourceMap
+                If idx >= 6 Then Exit For
+                Dim v As String = If(kvp.Value Is Nothing, "NULL", Convert.ToString(kvp.Value))
+                parts.Add("<span><strong>" & Server.HtmlEncode(kvp.Key) & ":</strong> " & Server.HtmlEncode(v) & "</span>")
+                idx += 1
+            Next
+            Return "<div class='text-muted' style='font-size:11px;'>" & String.Join(" &bull; ", parts.ToArray()) & "</div>"
+        End If
+        Return "<span class='text-muted'>-</span>"
+    End Function
+
+    ' =========================================================================================
+    ' SISTEM OBFUSKASI / HASH ROUTING TAB & SEKSI
+    ' Menyamarkan nama modul pada URL query string menggunakan hash kriptografis 16-karakter
+    ' agar nama tab internal tidak tampak secara kasat mata oleh pengguna.
+    ' =========================================================================================
+    Private Const TabHashSalt As String = "unt4r_b4ckup_2026"
+
+    Public Function ComputeFastHash(value As String) As String
+        If String.IsNullOrWhiteSpace(value) Then Return ""
+        Using md5 As System.Security.Cryptography.MD5 = System.Security.Cryptography.MD5.Create()
+            Dim bytes As Byte() = System.Text.Encoding.UTF8.GetBytes(value.Trim().ToLowerInvariant() & "_" & TabHashSalt)
+            Dim hashBytes As Byte() = md5.ComputeHash(bytes)
+            Dim sb As New System.Text.StringBuilder(16)
+            For i As Integer = 0 To 7
+                sb.Append(hashBytes(i).ToString("x2"))
+            Next
+            Return sb.ToString()
+        End Using
+    End Function
+
+    Public Function GetTabHash(tabName As String) As String
+        Dim normalized = ResolveTabName(tabName)
+        Select Case normalized
+            Case "dashboard": Return "cb5ba34f3607ca5c"
+            Case "backup": Return "c673b9e703314af4"
+            Case "pemulihan": Return "f8f20e8b205d73ce"
+            Case "riwayat": Return "0772d571253c7e42"
+            Case "operator": Return "2eb7f6f4104b0e43"
+            Case "ekspor": Return "7dc686f48955594a"
+            Case "summary": Return "cf8e6d83af216791"
+            Case Else: Return ComputeFastHash(normalized)
+        End Select
+    End Function
+
+    Public Function ResolveTabName(input As String) As String
+        If String.IsNullOrWhiteSpace(input) Then Return "dashboard"
+        Dim clean = input.Trim().ToLowerInvariant()
+        Select Case clean
+            Case "dashboard", "statistik", "benchmark", "cb5ba34f3607ca5c": Return "dashboard"
+            Case "backup", "c673b9e703314af4": Return "backup"
+            Case "pemulihan", "restore", "f8f20e8b205d73ce": Return "pemulihan"
+            Case "riwayat", "history", "0772d571253c7e42": Return "riwayat"
+            Case "operator", "operators", "2eb7f6f4104b0e43": Return "operator"
+            Case "ekspor", "export", "7dc686f48955594a": Return "ekspor"
+            Case "summary", "summary-report", "laporan", "cf8e6d83af216791": Return "summary"
+        End Select
+        Return "dashboard"
+    End Function
+
+    Public Function GetSectionHash(sectionName As String) As String
+        Dim normalized = ResolveSectionName(sectionName)
+        Select Case normalized
+            Case "otomatis": Return "c6cecdd7e984201b"
+            Case "tahun": Return "0421b6d310badcc0"
+            Case "active": Return "af0637e461a14601"
+            Case "history": Return "eda1c97168bdd54e"
+            Case "reconciliation": Return "6b43135689a0677b"
+            Case "ta": Return "71d7c3da0626bb7f"
+            Case "nim": Return "8195aa77091f5e1d"
+            Case Else: Return ComputeFastHash(normalized)
+        End Select
+    End Function
+
+    Public Function ResolveSectionName(input As String) As String
+        If String.IsNullOrWhiteSpace(input) Then Return ""
+        Dim clean = input.Trim().ToLowerInvariant()
+        Select Case clean
+            Case "otomatis", "c6cecdd7e984201b": Return "otomatis"
+            Case "tahun", "0421b6d310badcc0": Return "tahun"
+            Case "active", "af0637e461a14601": Return "active"
+            Case "history", "eda1c97168bdd54e": Return "history"
+            Case "reconciliation", "6b43135689a0677b": Return "reconciliation"
+            Case "ta", "71d7c3da0626bb7f": Return "ta"
+            Case "nim", "8195aa77091f5e1d": Return "nim"
+        End Select
+        Return clean
+    End Function
+
+    Public Function GetTabUrl(tabName As String, Optional sectionName As String = "", Optional extraParams As String = "") As String
+        Dim resolvedTab = ResolveTabName(tabName)
+        Dim hashTab = GetTabHash(resolvedTab)
+        Dim url As String = "index.aspx?tab=" & hashTab
+        If Not String.IsNullOrWhiteSpace(sectionName) Then
+            Dim hashSec = GetSectionHash(sectionName)
+            url &= "&section=" & hashSec
+        End If
+        If Not String.IsNullOrWhiteSpace(extraParams) Then
+            url &= "&" & extraParams.TrimStart("&"c, "?"c)
+        End If
+        Return url
     End Function
 
 

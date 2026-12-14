@@ -1,4 +1,4 @@
-﻿/*
+/*
   INSTALLER GABUNGAN MODUL BACKUP DATA LINTAR
 
   Target        : dec_dummy
@@ -772,11 +772,11 @@ BEGIN
  DECLARE @agent UNIQUEIDENTIFIER,@id UNIQUEIDENTIFIER;
  SELECT @agent=AgentId FROM dbo.BackupAgentNode WHERE IsPrimary=1 AND IsEnabled=1;
  IF @agent IS NULL THROW 51103,'Node backup utama belum didaftarkan.',1;
- DELETE dbo.BackupLookupRequest WHERE ExpiresAt<DATEADD(DAY,-7,SYSDATETIME());
+ DELETE dbo.BackupLookupRequest WHERE ExpiresAt<DATEADD(HOUR,-1,SYSDATETIME());
  SELECT TOP(1) @id=LookupId FROM dbo.BackupLookupRequest
  WHERE AgentId=@agent AND QueryType=@QueryType
   AND ISNULL(SearchKeyword,'')=ISNULL(@SearchKeyword,'') AND ISNULL(FilterYear,'')=ISNULL(@FilterYear,'')
-  AND ((Status IN('WAITING','CLAIMED') AND ExpiresAt>SYSDATETIME()) OR (Status='SUCCESS' AND CompletedAt>DATEADD(DAY,-7,SYSDATETIME()) AND ResultJson IS NOT NULL))
+  AND ((Status IN('WAITING','CLAIMED') AND ExpiresAt>SYSDATETIME()) OR (Status='SUCCESS' AND CompletedAt>DATEADD(MINUTE,-5,SYSDATETIME())))
  ORDER BY CreatedAt DESC;
  IF @id IS NULL
  BEGIN
@@ -933,6 +933,923 @@ END;
 GO
 
 /* ========================================================================== 
+   BAGIAN 14B : Verifikasi Integritas Isi Baris (SHA-256 + Bucket/Merkle Digest)
+   ========================================================================== */
+/* 1. Perluasan kolom ringkasan verifikasi isi pada BackupAgentPeriodInventory */
+IF COL_LENGTH(N'dbo.BackupAgentPeriodInventory', N'ContentStatus') IS NULL
+    ALTER TABLE dbo.BackupAgentPeriodInventory
+        ADD ContentStatus VARCHAR(25) NULL CONSTRAINT DF_BackupAgentPeriodInventory_ContentStatus DEFAULT('UNVERIFIED');
+GO
+IF COL_LENGTH(N'dbo.BackupAgentPeriodInventory', N'ContentMismatchCount') IS NULL
+    ALTER TABLE dbo.BackupAgentPeriodInventory
+        ADD ContentMismatchCount INT NOT NULL CONSTRAINT DF_BackupAgentPeriodInventory_ContentMismatchCount DEFAULT(0);
+GO
+IF COL_LENGTH(N'dbo.BackupAgentPeriodInventory', N'ContentVerifiedAt') IS NULL
+    ALTER TABLE dbo.BackupAgentPeriodInventory
+        ADD ContentVerifiedAt DATETIME2(0) NULL;
+GO
+IF COL_LENGTH(N'dbo.BackupAgentPeriodInventory', N'ContentDigest') IS NULL
+    ALTER TABLE dbo.BackupAgentPeriodInventory
+        ADD ContentDigest CHAR(64) NULL;
+GO
+
+/* 2. Tabel Antrean Pekerjaan Verifikasi Isi Data */
+IF OBJECT_ID(N'dbo.BackupContentVerificationJob', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.BackupContentVerificationJob
+    (
+        VerificationId UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_BackupContentVerificationJob PRIMARY KEY DEFAULT NEWID(),
+        AgentId UNIQUEIDENTIFIER NOT NULL,
+        TargetThAkdk CHAR(5) NULL,
+        BucketCount INT NOT NULL CONSTRAINT DF_BackupContentVerificationJob_BucketCount DEFAULT(32),
+        Status VARCHAR(20) NOT NULL CONSTRAINT DF_BackupContentVerificationJob_Status DEFAULT('WAITING'),
+        RequestedBy VARCHAR(50) NOT NULL,
+        MatchedTables INT NOT NULL CONSTRAINT DF_BackupContentVerificationJob_MatchedTables DEFAULT(0),
+        MismatchedTables INT NOT NULL CONSTRAINT DF_BackupContentVerificationJob_MismatchedTables DEFAULT(0),
+        TotalDiffRows INT NOT NULL CONSTRAINT DF_BackupContentVerificationJob_TotalDiffRows DEFAULT(0),
+        ProgressMessage NVARCHAR(500) NULL,
+        ErrorMessage NVARCHAR(2000) NULL,
+        LeaseExpiresAt DATETIME2(0) NULL,
+        CreatedAt DATETIME2(0) NOT NULL CONSTRAINT DF_BackupContentVerificationJob_CreatedAt DEFAULT SYSDATETIME(),
+        StartedAt DATETIME2(0) NULL,
+        CompletedAt DATETIME2(0) NULL,
+        CONSTRAINT FK_BackupContentVerificationJob_Agent FOREIGN KEY(AgentId) REFERENCES dbo.BackupAgentNode(AgentId),
+        CONSTRAINT CK_BackupContentVerificationJob_Status CHECK(Status IN('WAITING','CLAIMED','PROCESSING','SUCCESS','FAILED'))
+    );
+    CREATE INDEX IX_BackupContentVerificationJob_Queue ON dbo.BackupContentVerificationJob(AgentId, Status, CreatedAt DESC);
+END;
+GO
+
+/* 3. Tabel Hasil Perbandingan Digest Level-1 per (Periode, Tabel) */
+IF OBJECT_ID(N'dbo.BackupContentVerificationPeriod', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.BackupContentVerificationPeriod
+    (
+        VerificationId UNIQUEIDENTIFIER NOT NULL,
+        AgentId UNIQUEIDENTIFIER NOT NULL,
+        ThAkdk CHAR(5) NOT NULL,
+        TableName VARCHAR(30) NOT NULL,
+        LiveRowCount BIGINT NOT NULL CONSTRAINT DF_BackupContentVerificationPeriod_LiveRows DEFAULT(0),
+        BackupRowCount BIGINT NOT NULL CONSTRAINT DF_BackupContentVerificationPeriod_BackupRows DEFAULT(0),
+        LiveDigest CHAR(64) NULL,
+        BackupDigest CHAR(64) NULL,
+        Status VARCHAR(25) NOT NULL,
+        MismatchRowCount INT NOT NULL CONSTRAINT DF_BackupContentVerificationPeriod_MismatchRows DEFAULT(0),
+        VerifiedAt DATETIME2(0) NOT NULL CONSTRAINT DF_BackupContentVerificationPeriod_VerifiedAt DEFAULT SYSDATETIME(),
+        CONSTRAINT PK_BackupContentVerificationPeriod PRIMARY KEY(VerificationId, ThAkdk, TableName),
+        CONSTRAINT FK_BackupContentVerificationPeriod_Job FOREIGN KEY(VerificationId) REFERENCES dbo.BackupContentVerificationJob(VerificationId) ON DELETE CASCADE,
+        CONSTRAINT FK_BackupContentVerificationPeriod_Agent FOREIGN KEY(AgentId) REFERENCES dbo.BackupAgentNode(AgentId),
+        CONSTRAINT CK_BackupContentVerificationPeriod_Status CHECK(Status IN('MATCH','MISMATCH','ARCHIVED'))
+    );
+    CREATE INDEX IX_BackupContentVerificationPeriod_Latest ON dbo.BackupContentVerificationPeriod(AgentId, ThAkdk, TableName, VerifiedAt DESC);
+END;
+GO
+
+/* 4. Tabel Rincian Perbedaan Isi Baris (Level-3 Merkle Drill-Down) */
+IF OBJECT_ID(N'dbo.BackupContentVerificationDiff', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.BackupContentVerificationDiff
+    (
+        DiffId BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_BackupContentVerificationDiff PRIMARY KEY,
+        VerificationId UNIQUEIDENTIFIER NOT NULL,
+        ThAkdk CHAR(5) NOT NULL,
+        TableName VARCHAR(30) NOT NULL,
+        Nim1 CHAR(9) NOT NULL,
+        RowKey NVARCHAR(250) NOT NULL,
+        DiffType VARCHAR(25) NOT NULL,
+        LiveRowHash CHAR(64) NULL,
+        BackupRowHash CHAR(64) NULL,
+        LivePreviewJson NVARCHAR(MAX) NULL,
+        BackupPreviewJson NVARCHAR(MAX) NULL,
+        CreatedAt DATETIME2(0) NOT NULL CONSTRAINT DF_BackupContentVerificationDiff_CreatedAt DEFAULT SYSDATETIME(),
+        CONSTRAINT FK_BackupContentVerificationDiff_Job FOREIGN KEY(VerificationId) REFERENCES dbo.BackupContentVerificationJob(VerificationId) ON DELETE CASCADE,
+        CONSTRAINT CK_BackupContentVerificationDiff_Type CHECK(DiffType IN('MISSING_IN_BACKUP','EXTRA_IN_BACKUP','CONTENT_MISMATCH'))
+    );
+    CREATE INDEX IX_BackupContentVerificationDiff_Lookup ON dbo.BackupContentVerificationDiff(VerificationId, ThAkdk, TableName, Nim1);
+END;
+GO
+
+/* 5. Helper: Bangun Ekspresi Kanonik & RowKey Deterministik dari sys.columns
+   Menghasilkan ekspresi T-SQL yang identik untuk database aktif maupun database backup. */
+CREATE OR ALTER PROCEDURE dbo.sp_GetCanonicalTableMetadata
+    @TableName VARCHAR(30),
+    @IsBackupTable BIT = 0,
+    @CanonicalExpr NVARCHAR(MAX) OUTPUT,
+    @KeyExpr NVARCHAR(MAX) OUTPUT,
+    @PreviewSelectExpr NVARCHAR(MAX) OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @cleanTable VARCHAR(30) = LOWER(LTRIM(RTRIM(@TableName)));
+    IF @cleanTable NOT IN ('tbio01','treg','tkrs06','t_absensi14')
+        THROW 51301, 'Nama tabel verifikasi tidak valid.', 1;
+
+    DECLARE @physTable SYSNAME = CASE WHEN @IsBackupTable = 1 THEN @cleanTable + '_backup' ELSE @cleanTable END;
+    DECLARE @objId INT = OBJECT_ID(N'dbo.' + @physTable, N'U');
+    IF @objId IS NULL
+        THROW 51302, 'Tabel target untuk metadata hash tidak ditemukan.', 1;
+
+    /* Bangun ekspresi kanonik semua kolom non-computed, non-timestamp urut abjad nama kolom */
+    SELECT @CanonicalExpr = STUFF((
+        SELECT N' + NCHAR(31) + N''[' + LOWER(c.name) + N']='' + ' +
+            CASE
+                WHEN t.name IN ('date') THEN N'ISNULL(CONVERT(NVARCHAR(10),src.' + QUOTENAME(c.name) + N',23),N''<NULL>'')'
+                WHEN t.name IN ('datetime','smalldatetime','datetime2') THEN N'ISNULL(CONVERT(NVARCHAR(33),src.' + QUOTENAME(c.name) + N',126),N''<NULL>'')'
+                WHEN t.name IN ('datetimeoffset') THEN N'ISNULL(CONVERT(NVARCHAR(40),src.' + QUOTENAME(c.name) + N',127),N''<NULL>'')'
+                WHEN t.name IN ('time') THEN N'ISNULL(CONVERT(NVARCHAR(20),src.' + QUOTENAME(c.name) + N',108),N''<NULL>'')'
+                WHEN t.name IN ('binary','varbinary','image') THEN N'ISNULL(CONVERT(NVARCHAR(MAX),src.' + QUOTENAME(c.name) + N',1),N''<NULL>'')'
+                WHEN t.name IN ('float','real') THEN N'ISNULL(CONVERT(NVARCHAR(50),src.' + QUOTENAME(c.name) + N',2),N''<NULL>'')'
+                ELSE N'ISNULL(CONVERT(NVARCHAR(MAX),src.' + QUOTENAME(c.name) + N'),N''<NULL>'')'
+            END
+        FROM sys.columns c
+        JOIN sys.types t ON t.user_type_id = c.user_type_id
+        WHERE c.object_id = @objId
+          AND c.is_computed = 0
+          AND t.name NOT IN ('timestamp','rowversion')
+        ORDER BY LOWER(c.name), c.column_id
+        FOR XML PATH(''), TYPE
+    ).value('.', 'NVARCHAR(MAX)'), 1, 15, N'');
+
+    IF @CanonicalExpr IS NULL OR @CanonicalExpr = N''
+        THROW 51303, 'Tabel tidak memiliki kolom yang dapat di-hash.', 1;
+
+    SET @CanonicalExpr = N'CONVERT(NVARCHAR(MAX), N'''') + ' + @CanonicalExpr;
+
+    /* Bangun ekspresi Preview JSON ringkas (maks 16 kolom penting atau seluruh kolom) */
+    SELECT @PreviewSelectExpr = STUFF((
+        SELECT N', ' + QUOTENAME(c.name)
+        FROM sys.columns c
+        JOIN sys.types t ON t.user_type_id = c.user_type_id
+        WHERE c.object_id = @objId
+          AND c.is_computed = 0
+          AND t.name NOT IN ('timestamp','rowversion','image','varbinary','binary')
+        ORDER BY c.column_id
+        FOR XML PATH(''), TYPE
+    ).value('.', 'NVARCHAR(MAX)'), 1, 2, N'');
+
+    /* Temukan kolom kunci unik dari index atau fallback baku LINTAR */
+    DECLARE @keys TABLE (Ord INT IDENTITY(1,1), ColName SYSNAME);
+    DECLARE @indexId INT = (
+        SELECT TOP(1) i.index_id
+        FROM sys.indexes i
+        WHERE i.object_id = @objId AND i.is_unique = 1 AND i.is_disabled = 0 AND i.has_filter = 0
+        ORDER BY i.is_primary_key DESC, i.index_id
+    );
+
+    IF @indexId IS NOT NULL
+    BEGIN
+        INSERT @keys(ColName)
+        SELECT c.name
+        FROM sys.index_columns ic
+        JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        WHERE ic.object_id = @objId AND ic.index_id = @indexId AND ic.is_included_column = 0
+        ORDER BY ic.key_ordinal;
+    END;
+
+    IF NOT EXISTS (SELECT 1 FROM @keys)
+    BEGIN
+        IF @cleanTable = 'tbio01' INSERT @keys(ColName) VALUES ('nim1');
+        ELSE IF @cleanTable = 'treg' INSERT @keys(ColName) VALUES ('th_akdk'),('nim1');
+        ELSE IF @cleanTable = 'tkrs06' INSERT @keys(ColName) VALUES ('th_akdk'),('nim1'),('kode_mk'),('kd_kls');
+        ELSE IF @cleanTable = 't_absensi14' INSERT @keys(ColName) VALUES ('th_akdk'),('kd_mk'),('kd_kls'),('jns_kul'),('tgl_temu'),('nim1'),('temuke');
+    END;
+
+    SELECT @KeyExpr = STUFF((
+        SELECT N' + N''|'' + ISNULL(LTRIM(RTRIM(CONVERT(NVARCHAR(100),' +
+            CASE WHEN t.name IN ('datetime','smalldatetime','datetime2') THEN N'CONVERT(NVARCHAR(33),src.' + QUOTENAME(k.ColName) + N',126)'
+                 WHEN t.name = 'date' THEN N'CONVERT(NVARCHAR(10),src.' + QUOTENAME(k.ColName) + N',23)'
+                 ELSE N'src.' + QUOTENAME(k.ColName)
+            END + N'))),N'''')'
+        FROM @keys k
+        JOIN sys.columns c ON c.object_id = @objId AND LOWER(c.name) = LOWER(k.ColName)
+        JOIN sys.types t ON t.user_type_id = c.user_type_id
+        ORDER BY k.Ord
+        FOR XML PATH(''), TYPE
+    ).value('.', 'NVARCHAR(MAX)'), 1, 10, N'');
+
+    IF @KeyExpr IS NULL OR @KeyExpr = N''
+        SET @KeyExpr = N'LTRIM(RTRIM(CONVERT(NVARCHAR(100),src.nim1)))';
+END;
+GO
+
+/* 6. Hitung Digest Level-1 pada Database Aktif per (ThAkdk, TableName) */
+CREATE OR ALTER PROCEDURE dbo.sp_ComputeLivePeriodDigests
+    @ThAkdkList NVARCHAR(MAX),
+    @TableName VARCHAR(30) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @periods TABLE (ThAkdk CHAR(5) PRIMARY KEY);
+    INSERT @periods(ThAkdk)
+    SELECT DISTINCT CONVERT(CHAR(5), LTRIM(RTRIM(value)))
+    FROM STRING_SPLIT(ISNULL(@ThAkdkList, ''), ',')
+    WHERE LTRIM(RTRIM(value)) LIKE '[0-9][0-9][0-9][0-9][0-9]';
+
+    DECLARE @createdTemp BIT = 0;
+    IF OBJECT_ID('tempdb..#LivePeriodDigests') IS NULL
+    BEGIN
+        SET @createdTemp = 1;
+        CREATE TABLE #LivePeriodDigests
+        (
+            ThAkdk CHAR(5) NOT NULL,
+            TableName VARCHAR(30) NOT NULL,
+            RowCnt BIGINT NOT NULL,
+            DigestHash CHAR(64) NOT NULL,
+            PRIMARY KEY (ThAkdk, TableName)
+        );
+    END
+    ELSE
+    BEGIN
+        TRUNCATE TABLE #LivePeriodDigests;
+    END;
+
+    DECLARE @tables TABLE (TableName VARCHAR(30) PRIMARY KEY);
+    IF NULLIF(LTRIM(RTRIM(@TableName)), '') IS NOT NULL
+        INSERT @tables VALUES (LOWER(LTRIM(RTRIM(@TableName))));
+    ELSE
+        INSERT @tables VALUES ('tbio01'),('treg'),('tkrs06'),('t_absensi14');
+
+    DECLARE @curTable VARCHAR(30), @canonicalExpr NVARCHAR(MAX), @keyExpr NVARCHAR(MAX), @prevExpr NVARCHAR(MAX), @sql NVARCHAR(MAX);
+    DECLARE cur CURSOR LOCAL FAST_FORWARD FOR SELECT TableName FROM @tables;
+    OPEN cur;
+    FETCH NEXT FROM cur INTO @curTable;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        EXEC dbo.sp_GetCanonicalTableMetadata @curTable, 0, @canonicalExpr OUTPUT, @keyExpr OUTPUT, @prevExpr OUTPUT;
+
+        IF @curTable = 'tbio01'
+        BEGIN
+            SET @sql = N'
+                ;WITH PeriodNims AS (
+                    SELECT DISTINCT p.ThAkdk, r.nim1 FROM @p p JOIN dbo.treg r ON LTRIM(RTRIM(r.th_akdk)) = p.ThAkdk
+                    UNION
+                    SELECT DISTINCT p.ThAkdk, k.nim1 FROM @p p JOIN dbo.tkrs06 k ON LTRIM(RTRIM(k.th_akdk)) = p.ThAkdk
+                    UNION
+                    SELECT DISTINCT p.ThAkdk, a.nim1 FROM @p p JOIN dbo.t_absensi14 a ON LTRIM(RTRIM(a.th_akdk)) = p.ThAkdk
+                ),
+                Hashed AS (
+                    SELECT pn.ThAkdk, HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
+                    FROM PeriodNims pn
+                    JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
+                )
+                INSERT #LivePeriodDigests(ThAkdk, TableName, RowCnt, DigestHash)
+                SELECT
+                    p.ThAkdk,
+                    ''tbio01'',
+                    COUNT_BIG(h.H),
+                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
+                        CONVERT(VARCHAR(30), COUNT_BIG(h.H)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 1, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 5, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 9, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 13, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 17, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 21, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 25, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 29, 4))), 0))
+                    )), 2))
+                FROM @p p
+                LEFT JOIN Hashed h ON h.ThAkdk = p.ThAkdk
+                GROUP BY p.ThAkdk;';
+        END
+        ELSE
+        BEGIN
+            SET @sql = N'
+                ;WITH Hashed AS (
+                    SELECT LTRIM(RTRIM(src.th_akdk)) AS ThAkdk, HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
+                    FROM dbo.' + QUOTENAME(@curTable) + N' src
+                    JOIN @p p ON p.ThAkdk = LTRIM(RTRIM(src.th_akdk))
+                )
+                INSERT #LivePeriodDigests(ThAkdk, TableName, RowCnt, DigestHash)
+                SELECT
+                    p.ThAkdk,
+                    ''' + @curTable + N''',
+                    COUNT_BIG(h.H),
+                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
+                        CONVERT(VARCHAR(30), COUNT_BIG(h.H)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 1, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 5, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 9, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 13, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 17, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 21, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 25, 4))), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 29, 4))), 0))
+                    )), 2))
+                FROM @p p
+                LEFT JOIN Hashed h ON h.ThAkdk = p.ThAkdk
+                GROUP BY p.ThAkdk;';
+        END;
+
+        /* Jalankan via temp table karena @p tidak bisa langsung diteruskan sebagai TVP tanpa tipe global */
+        IF OBJECT_ID('tempdb..#TargetPeriods') IS NOT NULL DROP TABLE #TargetPeriods;
+        SELECT ThAkdk INTO #TargetPeriods FROM @periods;
+        SET @sql = REPLACE(@sql, N'FROM @p p', N'FROM #TargetPeriods p');
+        SET @sql = REPLACE(@sql, N'JOIN @p p', N'JOIN #TargetPeriods p');
+        EXEC sys.sp_executesql @sql;
+
+        FETCH NEXT FROM cur INTO @curTable;
+    END;
+    CLOSE cur;
+    DEALLOCATE cur;
+
+    IF @createdTemp = 1
+        SELECT ThAkdk, TableName, RowCnt, DigestHash FROM #LivePeriodDigests;
+END;
+GO
+
+/* 7. Permintaan Verifikasi Isi Data dari Web UI */
+CREATE OR ALTER PROCEDURE dbo.sp_RequestContentVerification
+    @ThAkdk CHAR(5) = NULL,
+    @RequestedBy VARCHAR(50)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+
+    /* Jalankan juga verifikasi jumlah mahasiswa agar status ringkasan ikut mutakhir */
+    EXEC dbo.sp_VerifyBackupPeriodInventory @ThAkdk = @ThAkdk;
+
+    DECLARE @agent UNIQUEIDENTIFIER, @id UNIQUEIDENTIFIER;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1;
+    IF @agent IS NULL THROW 51103, 'Node backup utama belum didaftarkan.', 1;
+
+    DECLARE @cleanTa CHAR(5) = NULLIF(LTRIM(RTRIM(@ThAkdk)), '');
+    IF @cleanTa IS NOT NULL AND @cleanTa NOT LIKE '[0-9][0-9][0-9][0-9][0-9]'
+        THROW 51304, 'Tahun Akademik target verifikasi tidak valid.', 1;
+
+    BEGIN TRAN;
+    /* Tandai job verifikasi yang lease-nya kedaluwarsa > 10 menit sebagai FAILED */
+    UPDATE dbo.BackupContentVerificationJob
+    SET Status = 'FAILED',
+        CompletedAt = SYSDATETIME(),
+        LeaseExpiresAt = NULL,
+        ErrorMessage = 'Batas waktu tunggu verifikasi oleh agent kedaluwarsa.'
+    WHERE AgentId = @agent
+      AND Status IN ('CLAIMED', 'PROCESSING')
+      AND LeaseExpiresAt < SYSDATETIME();
+
+    /* Reuse job WAITING/CLAIMED/PROCESSING yang masih aktif dengan cakupan sama */
+    SELECT TOP(1) @id = VerificationId
+    FROM dbo.BackupContentVerificationJob WITH (UPDLOCK, HOLDLOCK)
+    WHERE AgentId = @agent
+      AND Status IN ('WAITING', 'CLAIMED', 'PROCESSING')
+      AND ISNULL(TargetThAkdk, '') = ISNULL(@cleanTa, '')
+    ORDER BY CreatedAt DESC;
+
+    IF @id IS NULL
+    BEGIN
+        SET @id = NEWID();
+        INSERT dbo.BackupContentVerificationJob(VerificationId, AgentId, TargetThAkdk, BucketCount, Status, RequestedBy, ProgressMessage)
+        VALUES(@id, @agent, @cleanTa, 32, 'WAITING', @RequestedBy, 'Menunggu agent menghitung SHA-256 & Merkle digest database backup');
+    END;
+    COMMIT;
+
+    SELECT VerificationId, TargetThAkdk, BucketCount, Status, ProgressMessage, CreatedAt
+    FROM dbo.BackupContentVerificationJob WHERE VerificationId = @id;
+END;
+GO
+
+/* 8. Agent Claim Job Verifikasi Isi + Metadata Kanonik */
+CREATE OR ALTER PROCEDURE dbo.sp_AgentClaimContentVerification
+    @ApiKey NVARCHAR(256)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    DECLARE @agent UNIQUEIDENTIFIER, @id UNIQUEIDENTIFIER;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1 AND ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Token agent tidak valid.', 1;
+
+    BEGIN TRAN;
+    UPDATE dbo.BackupContentVerificationJob
+    SET Status = 'FAILED', CompletedAt = SYSDATETIME(), LeaseExpiresAt = NULL,
+        ErrorMessage = 'Verifikasi isi kedaluwarsa sebelum diselesaikan agent.'
+    WHERE AgentId = @agent AND Status IN ('CLAIMED', 'PROCESSING') AND LeaseExpiresAt < SYSDATETIME();
+
+    SELECT TOP(1) @id = VerificationId
+    FROM dbo.BackupContentVerificationJob WITH (UPDLOCK, READPAST)
+    WHERE AgentId = @agent AND Status = 'WAITING'
+    ORDER BY CreatedAt, VerificationId;
+
+    IF @id IS NOT NULL
+    BEGIN
+        UPDATE dbo.BackupContentVerificationJob
+        SET Status = 'CLAIMED',
+            StartedAt = COALESCE(StartedAt, SYSDATETIME()),
+            LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
+            ProgressMessage = 'Agent sedang menghitung digest SHA-256 level-1 pada database backup'
+        WHERE VerificationId = @id;
+    END;
+    COMMIT;
+
+    SELECT VerificationId, TargetThAkdk, BucketCount, Status
+    FROM dbo.BackupContentVerificationJob WHERE VerificationId = @id;
+END;
+GO
+
+/* 9. Level-1: Bandingkan Digest per (Periode, Tabel) antara Backup & Aktif */
+CREATE OR ALTER PROCEDURE dbo.sp_AgentComparePeriodDigests
+    @ApiKey NVARCHAR(256),
+    @VerificationId UNIQUEIDENTIFIER = NULL,
+    @BackupDigestsJson NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISJSON(@BackupDigestsJson) <> 1 THROW 51305, 'Payload digest periode tidak valid.', 1;
+
+    DECLARE @agent UNIQUEIDENTIFIER;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1 AND ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Token agent tidak valid.', 1;
+
+    IF @VerificationId IS NULL
+    BEGIN
+        SET @VerificationId = NEWID();
+        INSERT dbo.BackupContentVerificationJob(VerificationId, AgentId, TargetThAkdk, BucketCount, Status, RequestedBy, StartedAt, LeaseExpiresAt, ProgressMessage)
+        VALUES(@VerificationId, @agent, NULL, 32, 'PROCESSING', 'AgentAuto', SYSDATETIME(), DATEADD(MINUTE, 10, SYSDATETIME()), 'Membandingkan digest SHA-256 periode');
+    END
+    ELSE
+    BEGIN
+        UPDATE dbo.BackupContentVerificationJob
+        SET Status = 'PROCESSING',
+            LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
+            ProgressMessage = 'Membandingkan digest SHA-256 level-1 antara database aktif dan backup'
+        WHERE VerificationId = @VerificationId AND AgentId = @agent;
+        IF @@ROWCOUNT <> 1 THROW 51306, 'VerificationId tidak ditemukan untuk agent ini.', 1;
+    END;
+
+    DECLARE @backup TABLE
+    (
+        ThAkdk CHAR(5) NOT NULL,
+        TableName VARCHAR(30) NOT NULL,
+        BackupRowCount BIGINT NOT NULL,
+        BackupDigest CHAR(64) NOT NULL,
+        PRIMARY KEY (ThAkdk, TableName)
+    );
+
+    INSERT @backup(ThAkdk, TableName, BackupRowCount, BackupDigest)
+    SELECT
+        CONVERT(CHAR(5), LTRIM(RTRIM(JSON_VALUE([value], '$.thAkdk')))),
+        LOWER(LTRIM(RTRIM(JSON_VALUE([value], '$.tableName')))),
+        CONVERT(BIGINT, JSON_VALUE([value], '$.rowCount')),
+        LOWER(CONVERT(CHAR(64), LTRIM(RTRIM(JSON_VALUE([value], '$.digestHash')))))
+    FROM OPENJSON(@BackupDigestsJson)
+    WHERE JSON_VALUE([value], '$.thAkdk') LIKE '[0-9][0-9][0-9][0-9][0-9]'
+      AND LOWER(LTRIM(RTRIM(JSON_VALUE([value], '$.tableName')))) IN ('tbio01','treg','tkrs06','t_absensi14');
+
+    DECLARE @periodCsv NVARCHAR(MAX) = (
+        SELECT STUFF((SELECT DISTINCT ',' + ThAkdk FROM @backup FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 1, '')
+    );
+
+    CREATE TABLE #LivePeriodDigests
+    (
+        ThAkdk CHAR(5) NOT NULL,
+        TableName VARCHAR(30) NOT NULL,
+        RowCnt BIGINT NOT NULL,
+        DigestHash CHAR(64) NOT NULL,
+        PRIMARY KEY (ThAkdk, TableName)
+    );
+
+    IF @periodCsv IS NOT NULL AND @periodCsv <> ''
+    BEGIN
+        EXEC dbo.sp_ComputeLivePeriodDigests @ThAkdkList = @periodCsv, @TableName = NULL;
+    END;
+
+    /* Hitung apakah seluruh periode berstatus ARCHIVED (LiveRowCount total = 0 untuk 4 tabel) */
+    DECLARE @periodLiveTotals TABLE (ThAkdk CHAR(5) PRIMARY KEY, TotalLiveRows BIGINT);
+    INSERT @periodLiveTotals(ThAkdk, TotalLiveRows)
+    SELECT b.ThAkdk, SUM(ISNULL(l.RowCnt, 0))
+    FROM @backup b
+    LEFT JOIN #LivePeriodDigests l ON l.ThAkdk = b.ThAkdk AND l.TableName = b.TableName
+    GROUP BY b.ThAkdk;
+
+    DELETE FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId;
+    DELETE FROM dbo.BackupContentVerificationDiff WHERE VerificationId = @VerificationId;
+
+    INSERT dbo.BackupContentVerificationPeriod
+    (
+        VerificationId, AgentId, ThAkdk, TableName,
+        LiveRowCount, BackupRowCount, LiveDigest, BackupDigest, Status, MismatchRowCount
+    )
+    SELECT
+        @VerificationId,
+        @agent,
+        b.ThAkdk,
+        b.TableName,
+        ISNULL(l.RowCnt, 0),
+        b.BackupRowCount,
+        l.DigestHash,
+        b.BackupDigest,
+        CASE
+            WHEN pt.TotalLiveRows = 0 AND b.BackupRowCount > 0 THEN 'ARCHIVED'
+            WHEN ISNULL(l.RowCnt, 0) = b.BackupRowCount AND l.DigestHash = b.BackupDigest THEN 'MATCH'
+            ELSE 'MISMATCH'
+        END,
+        CASE
+            WHEN pt.TotalLiveRows = 0 AND b.BackupRowCount > 0 THEN 0
+            WHEN ISNULL(l.RowCnt, 0) = b.BackupRowCount AND l.DigestHash = b.BackupDigest THEN 0
+            ELSE ABS(ISNULL(l.RowCnt, 0) - b.BackupRowCount)
+        END
+    FROM @backup b
+    JOIN @periodLiveTotals pt ON pt.ThAkdk = b.ThAkdk
+    LEFT JOIN #LivePeriodDigests l ON l.ThAkdk = b.ThAkdk AND l.TableName = b.TableName;
+
+    DECLARE @matched INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId AND Status IN ('MATCH','ARCHIVED'));
+    DECLARE @mismatched INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId AND Status = 'MISMATCH');
+
+    UPDATE dbo.BackupContentVerificationJob
+    SET MatchedTables = @matched,
+        MismatchedTables = @mismatched,
+        ProgressMessage = CASE WHEN @mismatched > 0 THEN CONCAT('Ditemukan ', @mismatched, ' tabel dengan perbedaan digest; melakukan drill-down bucket Merkle...') ELSE 'Seluruh digest level-1 sesuai' END
+    WHERE VerificationId = @VerificationId;
+
+    SELECT @VerificationId AS VerificationId, ThAkdk, TableName, LiveRowCount, BackupRowCount, LiveDigest, BackupDigest, Status
+    FROM dbo.BackupContentVerificationPeriod
+    WHERE VerificationId = @VerificationId AND Status = 'MISMATCH'
+    ORDER BY ThAkdk DESC, TableName;
+END;
+GO
+
+/* 10. Level-2: Bandingkan Digest per Bucket NIM untuk (ThAkdk, TableName) yang Mismatch */
+CREATE OR ALTER PROCEDURE dbo.sp_AgentCompareBucketDigests
+    @ApiKey NVARCHAR(256),
+    @VerificationId UNIQUEIDENTIFIER,
+    @ThAkdk CHAR(5),
+    @TableName VARCHAR(30),
+    @BackupBucketsJson NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISJSON(@BackupBucketsJson) <> 1 THROW 51307, 'Payload bucket digest tidak valid.', 1;
+
+    DECLARE @agent UNIQUEIDENTIFIER, @bucketCount INT;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1 AND ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Token agent tidak valid.', 1;
+
+    SELECT @bucketCount = BucketCount FROM dbo.BackupContentVerificationJob WHERE VerificationId = @VerificationId AND AgentId = @agent;
+    IF @bucketCount IS NULL THROW 51306, 'VerificationId tidak valid.', 1;
+
+    DECLARE @cleanTable VARCHAR(30) = LOWER(LTRIM(RTRIM(@TableName)));
+    IF @cleanTable NOT IN ('tbio01','treg','tkrs06','t_absensi14') THROW 51301, 'Nama tabel tidak valid.', 1;
+
+    UPDATE dbo.BackupContentVerificationJob
+    SET LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
+        ProgressMessage = CONCAT('Membandingkan bucket Merkle TA ', @ThAkdk, ' tabel ', @cleanTable)
+    WHERE VerificationId = @VerificationId;
+
+    DECLARE @backupBuckets TABLE (BucketId INT PRIMARY KEY, BackupRowCount BIGINT NOT NULL, BackupDigest CHAR(64) NOT NULL);
+    INSERT @backupBuckets(BucketId, BackupRowCount, BackupDigest)
+    SELECT
+        CONVERT(INT, JSON_VALUE([value], '$.bucketId')),
+        CONVERT(BIGINT, JSON_VALUE([value], '$.rowCount')),
+        LOWER(CONVERT(CHAR(64), LTRIM(RTRIM(JSON_VALUE([value], '$.digestHash')))))
+    FROM OPENJSON(@BackupBucketsJson);
+
+    DECLARE @canonicalExpr NVARCHAR(MAX), @keyExpr NVARCHAR(MAX), @prevExpr NVARCHAR(MAX), @sql NVARCHAR(MAX);
+    EXEC dbo.sp_GetCanonicalTableMetadata @cleanTable, 0, @canonicalExpr OUTPUT, @keyExpr OUTPUT, @prevExpr OUTPUT;
+
+    CREATE TABLE #LiveBuckets (BucketId INT PRIMARY KEY, LiveRowCount BIGINT NOT NULL, LiveDigest CHAR(64) NOT NULL);
+
+    IF @cleanTable = 'tbio01'
+    BEGIN
+        SET @sql = N'
+            ;WITH PeriodNims AS (
+                SELECT DISTINCT nim1 FROM dbo.treg WHERE LTRIM(RTRIM(th_akdk)) = @ta
+                UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE LTRIM(RTRIM(th_akdk)) = @ta
+                UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE LTRIM(RTRIM(th_akdk)) = @ta
+            ),
+            Hashed AS (
+                SELECT
+                    CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) AS BucketId,
+                    HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
+                FROM PeriodNims pn
+                JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
+            )
+            INSERT #LiveBuckets(BucketId, LiveRowCount, LiveDigest)
+            SELECT BucketId, COUNT_BIG(*),
+                LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
+                    CONVERT(VARCHAR(30), COUNT_BIG(*)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+                )), 2))
+            FROM Hashed
+            GROUP BY BucketId;';
+    END
+    ELSE
+    BEGIN
+        SET @sql = N'
+            ;WITH Hashed AS (
+                SELECT
+                    CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) AS BucketId,
+                    HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
+                FROM dbo.' + QUOTENAME(@cleanTable) + N' src
+                WHERE LTRIM(RTRIM(src.th_akdk)) = @ta
+            )
+            INSERT #LiveBuckets(BucketId, LiveRowCount, LiveDigest)
+            SELECT BucketId, COUNT_BIG(*),
+                LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
+                    CONVERT(VARCHAR(30), COUNT_BIG(*)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+                )), 2))
+            FROM Hashed
+            GROUP BY BucketId;';
+    END;
+
+    EXEC sys.sp_executesql @sql, N'@ta CHAR(5), @bc INT', @ta = @ThAkdk, @bc = @bucketCount;
+
+    SELECT
+        COALESCE(l.BucketId, b.BucketId) AS BucketId,
+        ISNULL(l.LiveRowCount, 0) AS LiveRowCount,
+        ISNULL(b.BackupRowCount, 0) AS BackupRowCount
+    FROM #LiveBuckets l
+    FULL OUTER JOIN @backupBuckets b ON b.BucketId = l.BucketId
+    WHERE ISNULL(l.LiveRowCount, 0) <> ISNULL(b.BackupRowCount, 0)
+       OR ISNULL(l.LiveDigest, '') <> ISNULL(b.BackupDigest, '')
+    ORDER BY BucketId;
+END;
+GO
+
+/* 11. Level-3: Bandingkan Baris pada Bucket yang Berbeda & Simpan Rincian Diff */
+CREATE OR ALTER PROCEDURE dbo.sp_AgentCompareBucketRows
+    @ApiKey NVARCHAR(256),
+    @VerificationId UNIQUEIDENTIFIER,
+    @ThAkdk CHAR(5),
+    @TableName VARCHAR(30),
+    @BucketIdsJson NVARCHAR(MAX),
+    @BackupRowsJson NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISJSON(@BucketIdsJson) <> 1 OR ISJSON(@BackupRowsJson) <> 1
+        THROW 51308, 'Payload baris bucket verifikasi tidak valid.', 1;
+
+    DECLARE @agent UNIQUEIDENTIFIER, @bucketCount INT;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1 AND ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Token agent tidak valid.', 1;
+
+    SELECT @bucketCount = BucketCount FROM dbo.BackupContentVerificationJob WHERE VerificationId = @VerificationId AND AgentId = @agent;
+    IF @bucketCount IS NULL THROW 51306, 'VerificationId tidak valid.', 1;
+
+    DECLARE @cleanTable VARCHAR(30) = LOWER(LTRIM(RTRIM(@TableName)));
+    IF @cleanTable NOT IN ('tbio01','treg','tkrs06','t_absensi14') THROW 51301, 'Nama tabel tidak valid.', 1;
+
+    IF OBJECT_ID('tempdb..#TargetBuckets') IS NOT NULL DROP TABLE #TargetBuckets;
+    CREATE TABLE #TargetBuckets (BucketId INT PRIMARY KEY);
+    INSERT #TargetBuckets(BucketId)
+    SELECT DISTINCT CONVERT(INT, [value]) FROM OPENJSON(@BucketIdsJson);
+
+    DECLARE @backupRows TABLE
+    (
+        Nim1 CHAR(9) NOT NULL,
+        RowKey NVARCHAR(250) NOT NULL,
+        RowHash CHAR(64) NOT NULL,
+        PreviewJson NVARCHAR(MAX) NULL,
+        PRIMARY KEY (RowKey)
+    );
+
+    INSERT @backupRows(Nim1, RowKey, RowHash, PreviewJson)
+    SELECT
+        CONVERT(CHAR(9), LTRIM(RTRIM(JSON_VALUE([value], '$.nim1')))),
+        CONVERT(NVARCHAR(250), JSON_VALUE([value], '$.rowKey')),
+        LOWER(CONVERT(CHAR(64), LTRIM(RTRIM(JSON_VALUE([value], '$.rowHash'))))),
+        JSON_QUERY([value], '$.preview')
+    FROM OPENJSON(@BackupRowsJson);
+
+    DECLARE @canonicalExpr NVARCHAR(MAX), @keyExpr NVARCHAR(MAX), @prevExpr NVARCHAR(MAX), @sql NVARCHAR(MAX);
+    EXEC dbo.sp_GetCanonicalTableMetadata @cleanTable, 0, @canonicalExpr OUTPUT, @keyExpr OUTPUT, @prevExpr OUTPUT;
+
+    CREATE TABLE #LiveRows
+    (
+        Nim1 CHAR(9) NOT NULL,
+        RowKey NVARCHAR(250) NOT NULL,
+        RowHash CHAR(64) NOT NULL,
+        PreviewJson NVARCHAR(MAX) NULL
+    );
+
+    IF @cleanTable = 'tbio01'
+    BEGIN
+        SET @sql = N'
+            ;WITH PeriodNims AS (
+                SELECT DISTINCT nim1 FROM dbo.treg WHERE LTRIM(RTRIM(th_akdk)) = @ta
+                UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE LTRIM(RTRIM(th_akdk)) = @ta
+                UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE LTRIM(RTRIM(th_akdk)) = @ta
+            ),
+            Scoped AS (
+                SELECT
+                    CONVERT(CHAR(9), LTRIM(RTRIM(src.nim1))) AS Nim1,
+                    CONVERT(NVARCHAR(240), ' + @keyExpr + N') AS BaseKey,
+                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N'), 2)) AS RowHash,
+                    (SELECT ' + @prevExpr + N' FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+                FROM PeriodNims pn
+                JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
+                JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc)
+            )
+            INSERT #LiveRows(Nim1, RowKey, RowHash, PreviewJson)
+            SELECT
+                Nim1,
+                LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N''#'' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'''' END, 250),
+                RowHash,
+                PreviewJson
+            FROM Scoped;';
+    END
+    ELSE
+    BEGIN
+        SET @sql = N'
+            ;WITH Scoped AS (
+                SELECT
+                    CONVERT(CHAR(9), LTRIM(RTRIM(src.nim1))) AS Nim1,
+                    CONVERT(NVARCHAR(240), ' + @keyExpr + N') AS BaseKey,
+                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N'), 2)) AS RowHash,
+                    (SELECT ' + @prevExpr + N' FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+                FROM dbo.' + QUOTENAME(@cleanTable) + N' src
+                JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc)
+                WHERE LTRIM(RTRIM(src.th_akdk)) = @ta
+            )
+            INSERT #LiveRows(Nim1, RowKey, RowHash, PreviewJson)
+            SELECT
+                Nim1,
+                LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N''#'' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'''' END, 250),
+                RowHash,
+                PreviewJson
+            FROM Scoped;';
+    END;
+
+    EXEC sys.sp_executesql @sql, N'@ta CHAR(5), @bc INT', @ta = @ThAkdk, @bc = @bucketCount;
+
+    DECLARE @diffs TABLE
+    (
+        Nim1 CHAR(9) NOT NULL,
+        RowKey NVARCHAR(250) NOT NULL,
+        DiffType VARCHAR(25) NOT NULL,
+        LiveRowHash CHAR(64) NULL,
+        BackupRowHash CHAR(64) NULL,
+        LivePreviewJson NVARCHAR(MAX) NULL,
+        BackupPreviewJson NVARCHAR(MAX) NULL
+    );
+
+    INSERT @diffs(Nim1, RowKey, DiffType, LiveRowHash, BackupRowHash, LivePreviewJson, BackupPreviewJson)
+    SELECT
+        COALESCE(l.Nim1, b.Nim1),
+        COALESCE(l.RowKey, b.RowKey),
+        CASE
+            WHEN b.RowKey IS NULL THEN 'MISSING_IN_BACKUP'
+            WHEN l.RowKey IS NULL THEN 'EXTRA_IN_BACKUP'
+            ELSE 'CONTENT_MISMATCH'
+        END,
+        l.RowHash,
+        b.RowHash,
+        l.PreviewJson,
+        b.PreviewJson
+    FROM #LiveRows l
+    FULL OUTER JOIN @backupRows b ON b.RowKey = l.RowKey
+    WHERE l.RowKey IS NULL OR b.RowKey IS NULL OR l.RowHash <> b.RowHash;
+
+    /* Simpan maksimal 500 rincian diff per job agar ukuran tabel audit tetap terkendali */
+    DECLARE @existingDiffs INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationDiff WHERE VerificationId = @VerificationId);
+    DECLARE @remainingCap INT = CASE WHEN 500 - @existingDiffs > 0 THEN 500 - @existingDiffs ELSE 0 END;
+
+    IF @remainingCap > 0
+    BEGIN
+        INSERT dbo.BackupContentVerificationDiff
+        (
+            VerificationId, ThAkdk, TableName, Nim1, RowKey, DiffType,
+            LiveRowHash, BackupRowHash, LivePreviewJson, BackupPreviewJson
+        )
+        SELECT TOP(@remainingCap)
+            @VerificationId, @ThAkdk, @cleanTable, Nim1, RowKey, DiffType,
+            LiveRowHash, BackupRowHash, LivePreviewJson, BackupPreviewJson
+        FROM @diffs
+        ORDER BY Nim1, RowKey;
+    END;
+
+    DECLARE @batchDiffs INT = (SELECT COUNT(*) FROM @diffs);
+    DECLARE @missing INT = (SELECT COUNT(*) FROM @diffs WHERE DiffType = 'MISSING_IN_BACKUP');
+    DECLARE @extra INT = (SELECT COUNT(*) FROM @diffs WHERE DiffType = 'EXTRA_IN_BACKUP');
+    DECLARE @modified INT = (SELECT COUNT(*) FROM @diffs WHERE DiffType = 'CONTENT_MISMATCH');
+
+    /* Akumulasi jumlah baris selisih aktual pada periode/tabel ini */
+    DECLARE @storedForTable INT = (
+        SELECT COUNT(*)
+        FROM dbo.BackupContentVerificationDiff d
+        WHERE d.VerificationId = @VerificationId AND d.ThAkdk = @ThAkdk AND d.TableName = @cleanTable
+    );
+    UPDATE dbo.BackupContentVerificationPeriod
+    SET MismatchRowCount = CASE WHEN @storedForTable > MismatchRowCount THEN @storedForTable ELSE MismatchRowCount END
+    WHERE VerificationId = @VerificationId AND ThAkdk = @ThAkdk AND TableName = @cleanTable;
+
+    UPDATE dbo.BackupContentVerificationJob
+    SET LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
+        TotalDiffRows = TotalDiffRows + @batchDiffs
+    WHERE VerificationId = @VerificationId;
+
+    SELECT @batchDiffs AS DiffRows, @missing AS MissingInBackup, @extra AS ExtraInBackup, @modified AS ContentMismatch;
+END;
+GO
+
+/* 12. Selesaikan Job Verifikasi & Mutakhirkan Status pada BackupAgentPeriodInventory */
+CREATE OR ALTER PROCEDURE dbo.sp_AgentCompleteContentVerification
+    @ApiKey NVARCHAR(256),
+    @VerificationId UNIQUEIDENTIFIER,
+    @Success BIT = 1,
+    @ErrorMessage NVARCHAR(2000) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    DECLARE @agent UNIQUEIDENTIFIER;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1 AND ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Token agent tidak valid.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.BackupContentVerificationJob WHERE VerificationId = @VerificationId AND AgentId = @agent)
+        THROW 51306, 'VerificationId tidak ditemukan.', 1;
+
+    BEGIN TRAN;
+    IF @Success = 0
+    BEGIN
+        UPDATE dbo.BackupContentVerificationJob
+        SET Status = 'FAILED',
+            CompletedAt = SYSDATETIME(),
+            LeaseExpiresAt = NULL,
+            ErrorMessage = LEFT(ISNULL(NULLIF(LTRIM(RTRIM(@ErrorMessage)), ''), 'Verifikasi isi data gagal.'), 2000),
+            ProgressMessage = NULL
+        WHERE VerificationId = @VerificationId;
+    END
+    ELSE
+    BEGIN
+        DECLARE @matched INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId AND Status IN ('MATCH','ARCHIVED'));
+        DECLARE @mismatched INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId AND Status = 'MISMATCH');
+        DECLARE @diffRows INT = (SELECT ISNULL(SUM(CASE WHEN MismatchRowCount > 0 THEN MismatchRowCount ELSE ABS(LiveRowCount - BackupRowCount) END), 0) FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId AND Status = 'MISMATCH');
+
+        UPDATE dbo.BackupContentVerificationJob
+        SET Status = 'SUCCESS',
+            MatchedTables = @matched,
+            MismatchedTables = @mismatched,
+            TotalDiffRows = CASE WHEN TotalDiffRows > @diffRows THEN TotalDiffRows ELSE @diffRows END,
+            CompletedAt = SYSDATETIME(),
+            LeaseExpiresAt = NULL,
+            ErrorMessage = NULL,
+            ProgressMessage = CASE
+                WHEN @mismatched = 0 THEN CONCAT('Verifikasi SHA-256 selesai: ', @matched, ' tabel periode cocok 100%.')
+                ELSE CONCAT('Verifikasi SHA-256 selesai: ditemukan selisih isi pada ', @mismatched, ' tabel periode.')
+            END
+        WHERE VerificationId = @VerificationId;
+
+        /* Mutakhirkan BackupAgentPeriodInventory berdasarkan hasil verifikasi isi per periode */
+        ;WITH PeriodAgg AS (
+            SELECT
+                p.ThAkdk,
+                CASE
+                    WHEN MAX(CASE WHEN p.Status = 'MISMATCH' THEN 1 ELSE 0 END) = 1 THEN 'CONTENT_MISMATCH'
+                    WHEN MAX(CASE WHEN p.Status = 'ARCHIVED' THEN 1 ELSE 0 END) = 1 THEN 'ARCHIVED'
+                    ELSE 'CONTENT_MATCH'
+                END AS NewContentStatus,
+                SUM(p.MismatchRowCount) AS TotalMismatchRows,
+                LOWER(CONVERT(CHAR(64), HASHBYTES('SHA2_256', (
+                    SELECT p2.TableName + ':' + ISNULL(p2.BackupDigest, '') + ';'
+                    FROM dbo.BackupContentVerificationPeriod p2
+                    WHERE p2.VerificationId = @VerificationId AND p2.ThAkdk = p.ThAkdk
+                    ORDER BY p2.TableName
+                    FOR XML PATH(''), TYPE
+                ).value('.', 'NVARCHAR(MAX)')), 2)) AS CombinedDigest
+            FROM dbo.BackupContentVerificationPeriod p
+            WHERE p.VerificationId = @VerificationId
+            GROUP BY p.ThAkdk
+        )
+        UPDATE inv
+        SET inv.ContentStatus = pa.NewContentStatus,
+            inv.ContentMismatchCount = pa.TotalMismatchRows,
+            inv.ContentVerifiedAt = SYSDATETIME(),
+            inv.ContentDigest = pa.CombinedDigest,
+            inv.VerificationStatus = CASE
+                WHEN pa.NewContentStatus = 'CONTENT_MISMATCH' THEN 'MISMATCH'
+                WHEN pa.NewContentStatus = 'ARCHIVED' THEN 'ARCHIVED'
+                WHEN inv.StudentCount = ISNULL(inv.LiveStudentCount, 0) THEN 'VERIFIED'
+                ELSE inv.VerificationStatus
+            END,
+            inv.VerifiedAt = SYSDATETIME()
+        FROM dbo.BackupAgentPeriodInventory inv
+        JOIN PeriodAgg pa ON pa.ThAkdk = inv.ThAkdk
+        WHERE inv.AgentId = @agent;
+    END;
+    COMMIT;
+
+    SELECT VerificationId, Status, MatchedTables, MismatchedTables, TotalDiffRows, ProgressMessage, CompletedAt
+    FROM dbo.BackupContentVerificationJob WHERE VerificationId = @VerificationId;
+END;
+GO
+
+/* ========================================================================== 
    BAGIAN 15/17 : 07_scheduler\01_configuration_and_schedule.sql
    ========================================================================== */
 /*
@@ -1038,6 +1955,19 @@ GRANT SELECT, INSERT ON dbo.tbio01 TO [IIS APPPOOL\DefaultAppPool];
 GRANT SELECT, INSERT ON dbo.treg TO [IIS APPPOOL\DefaultAppPool];
 GRANT SELECT, INSERT ON dbo.tkrs06 TO [IIS APPPOOL\DefaultAppPool];
 GRANT SELECT, INSERT ON dbo.t_absensi14 TO [IIS APPPOOL\DefaultAppPool];
+
+/* 13. Hak Eksekusi IIS App Pool */
+GRANT EXECUTE ON dbo.sp_GetCanonicalTableMetadata TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_ComputeLivePeriodDigests TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_RequestContentVerification TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_AgentClaimContentVerification TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_AgentComparePeriodDigests TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_AgentCompareBucketDigests TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_AgentCompareBucketRows TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_AgentCompleteContentVerification TO [IIS APPPOOL\DefaultAppPool];
+GRANT SELECT ON dbo.BackupContentVerificationJob TO [IIS APPPOOL\DefaultAppPool];
+GRANT SELECT ON dbo.BackupContentVerificationPeriod TO [IIS APPPOOL\DefaultAppPool];
+GRANT SELECT ON dbo.BackupContentVerificationDiff TO [IIS APPPOOL\DefaultAppPool];
 GO
 
 /* ========================================================================== 
@@ -1066,6 +1996,10 @@ INSERT @RequiredObjects(ObjectName,ObjectType) VALUES
  ('sp_AgentConfirmBackupBatch','P'),('sp_AgentConfirmRestoreBatch','P'),
  ('sp_AgentSyncPeriodInventory','P'),
  ('sp_VerifyBackupPeriodInventory','P'),
+ ('BackupContentVerificationJob','U'),('BackupContentVerificationPeriod','U'),('BackupContentVerificationDiff','U'),
+ ('sp_GetCanonicalTableMetadata','P'),('sp_ComputeLivePeriodDigests','P'),('sp_RequestContentVerification','P'),
+ ('sp_AgentClaimContentVerification','P'),('sp_AgentComparePeriodDigests','P'),('sp_AgentCompareBucketDigests','P'),
+ ('sp_AgentCompareBucketRows','P'),('sp_AgentCompleteContentVerification','P'),
  ('BackupJobConfiguration','U'),('sp_SaveBackupJobConfiguration','P');
 
 SELECT ObjectName,ObjectType,

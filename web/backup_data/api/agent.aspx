@@ -54,7 +54,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
             If context.Request.ContentLength > 104857600 Then WriteJson(context, 413, New With {.ok = False, .message = "Payload melebihi batas 100 MB."}) : Return
             
             Dim action = If(context.Request.QueryString("action"), "").Trim().ToLowerInvariant()
-            If Array.IndexOf(New String() {"heartbeat", "schema", "claim", "backupbatch", "backupconfirm", "backupmetrics", "restorepush", "restorecomplete", "exportconfirm", "inventory", "jobprogress", "jobfail", "lookupclaim", "lookupcomplete", "sourcecheck"}, action) < 0 Then
+            If Array.IndexOf(New String() {"heartbeat", "schema", "claim", "backupbatch", "backupconfirm", "backupmetrics", "restorepush", "restorecomplete", "exportconfirm", "inventory", "jobprogress", "jobfail", "lookupclaim", "lookupcomplete", "sourcecheck", "verifyclaim", "verifydigests", "verifybuckets", "verifyrows", "verifycomplete"}, action) < 0 Then
                 WriteJson(context, 404, New With {.ok = False, .message = "Endpoint tidak tersedia."}) : Return
             End If
             
@@ -94,6 +94,11 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
      Case "lookupclaim" : WriteJson(context,200,ClaimLookup(cn,apiKey))
      Case "lookupcomplete" : WriteJson(context,200,CompleteLookup(cn,apiKey,GetValue(body,"lookupId"),body))
      Case "sourcecheck" : WriteJson(context,200,CheckSourceNims(cn,apiKey,body))
+     Case "verifyclaim" : WriteJson(context,200,ClaimContentVerification(cn,apiKey,body))
+     Case "verifydigests" : WriteJson(context,200,ComparePeriodDigests(cn,apiKey,body))
+     Case "verifybuckets" : WriteJson(context,200,CompareBucketDigests(cn,apiKey,body))
+     Case "verifyrows" : WriteJson(context,200,CompareBucketRows(cn,apiKey,body))
+     Case "verifycomplete" : WriteJson(context,200,CompleteContentVerification(cn,apiKey,body))
     End Select
    End Using
   Catch ex As HttpException
@@ -711,6 +716,157 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
    End While
   End Using
   Return result
+ End Function
+
+ Private Function GetCanonicalHashMetadata(cn As SqlConnection) As Dictionary(Of String,Object)
+  Dim meta As New Dictionary(Of String,Object)(StringComparer.OrdinalIgnoreCase)
+  For Each tName As String In New String(){"tbio01","treg","tkrs06","t_absensi14"}
+   Using cmd As New SqlCommand("dbo.sp_GetCanonicalTableMetadata",cn)
+    cmd.CommandType=CommandType.StoredProcedure
+    cmd.Parameters.Add("@TableName",SqlDbType.VarChar,30).Value=tName
+    cmd.Parameters.Add("@IsBackupTable",SqlDbType.Bit).Value=False
+    Dim pCan=cmd.Parameters.Add("@CanonicalExpr",SqlDbType.NVarChar,-1) : pCan.Direction=ParameterDirection.Output
+    Dim pKey=cmd.Parameters.Add("@KeyExpr",SqlDbType.NVarChar,-1) : pKey.Direction=ParameterDirection.Output
+    Dim pPrev=cmd.Parameters.Add("@PreviewSelectExpr",SqlDbType.NVarChar,-1) : pPrev.Direction=ParameterDirection.Output
+    cmd.ExecuteNonQuery()
+    Dim item As New Dictionary(Of String,Object)()
+    item("canonicalExpr")=Convert.ToString(pCan.Value)
+    item("keyExpr")=Convert.ToString(pKey.Value)
+    item("previewExpr")=Convert.ToString(pPrev.Value)
+    meta(tName)=item
+   End Using
+  Next
+  Return meta
+ End Function
+
+ Private Function ClaimContentVerification(cn As SqlConnection,apiKey As String,body As Dictionary(Of String,Object)) As Object
+  Dim includeMeta=String.Equals(GetValue(body,"withMeta"),"true",StringComparison.OrdinalIgnoreCase)
+  Using cmd As New SqlCommand("dbo.sp_AgentClaimContentVerification",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   Using rd=cmd.ExecuteReader()
+    If rd.Read() Then
+     Dim vId=rd("VerificationId").ToString()
+     Dim targetTa=DbText(rd,"TargetThAkdk")
+     Dim bucketCount=Convert.ToInt32(rd("BucketCount"))
+     rd.Close()
+     Return New With {.ok=True,.hasJob=True,.verificationId=vId,.targetThAkdk=targetTa,.bucketCount=bucketCount,.tables=New String(){"tbio01","treg","tkrs06","t_absensi14"},.meta=GetCanonicalHashMetadata(cn)}
+    End If
+   End Using
+  End Using
+  If includeMeta Then
+   Return New With {.ok=True,.hasJob=False,.bucketCount=32,.tables=New String(){"tbio01","treg","tkrs06","t_absensi14"},.meta=GetCanonicalHashMetadata(cn)}
+  End If
+  Return New With {.ok=True,.hasJob=False}
+ End Function
+
+ Private Function ComparePeriodDigests(cn As SqlConnection,apiKey As String,body As Dictionary(Of String,Object)) As Object
+  If Not body.ContainsKey("digests") Then Throw New HttpException(400,"Payload digests periode tidak tersedia.")
+  Dim vId As Guid, hasVId=Guid.TryParse(GetValue(body,"verificationId"),vId)
+  Dim mismatched As New List(Of Dictionary(Of String,Object))()
+  Dim resolvedId As String=""
+  Using cmd As New SqlCommand("dbo.sp_AgentComparePeriodDigests",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.CommandTimeout=300
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   cmd.Parameters.Add("@VerificationId",SqlDbType.UniqueIdentifier).Value=If(hasVId,CType(vId,Object),DBNull.Value)
+   cmd.Parameters.Add("@BackupDigestsJson",SqlDbType.NVarChar,-1).Value=CreateJsonSerializer().Serialize(body("digests"))
+   Using rd=cmd.ExecuteReader()
+    While rd.Read()
+     resolvedId=rd("VerificationId").ToString()
+     Dim row As New Dictionary(Of String,Object)()
+     row("thAkdk")=DbText(rd,"ThAkdk")
+     row("tableName")=DbText(rd,"TableName")
+     row("liveRowCount")=Convert.ToInt64(rd("LiveRowCount"))
+     row("backupRowCount")=Convert.ToInt64(rd("BackupRowCount"))
+     row("liveDigest")=DbText(rd,"LiveDigest")
+     row("backupDigest")=DbText(rd,"BackupDigest")
+     row("status")=DbText(rd,"Status")
+     mismatched.Add(row)
+    End While
+   End Using
+  End Using
+  If resolvedId="" AndAlso hasVId Then resolvedId=vId.ToString()
+  If resolvedId="" Then
+   Using idCmd As New SqlCommand("SELECT TOP(1) j.VerificationId FROM dbo.BackupContentVerificationJob j JOIN dbo.BackupAgentNode a ON a.AgentId=j.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND a.ApiKeyHash=HASHBYTES('SHA2_256',@t) ORDER BY j.CreatedAt DESC",cn)
+    idCmd.Parameters.Add("@t",SqlDbType.NVarChar,256).Value=apiKey
+    Dim scalar=idCmd.ExecuteScalar()
+    If scalar IsNot Nothing AndAlso Not IsDBNull(scalar) Then resolvedId=scalar.ToString()
+   End Using
+  End If
+  Return New With {.ok=True,.verificationId=resolvedId,.mismatched=mismatched}
+ End Function
+
+ Private Function CompareBucketDigests(cn As SqlConnection,apiKey As String,body As Dictionary(Of String,Object)) As Object
+  Dim vId As Guid : If Not Guid.TryParse(GetValue(body,"verificationId"),vId) Then Throw New HttpException(400,"VerificationId tidak valid.")
+  Dim thAkdk=GetValue(body,"thAkdk").Trim()
+  If Not IsAcademicPeriod(thAkdk) Then Throw New HttpException(400,"Tahun Akademik tidak valid.")
+  Dim tableName=GetValue(body,"tableName").Trim().ToLowerInvariant()
+  If Not body.ContainsKey("buckets") Then Throw New HttpException(400,"Payload buckets tidak tersedia.")
+  Dim mismatchedBuckets As New List(Of Dictionary(Of String,Object))()
+  Using cmd As New SqlCommand("dbo.sp_AgentCompareBucketDigests",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.CommandTimeout=300
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   cmd.Parameters.Add("@VerificationId",SqlDbType.UniqueIdentifier).Value=vId
+   cmd.Parameters.Add("@ThAkdk",SqlDbType.Char,5).Value=thAkdk
+   cmd.Parameters.Add("@TableName",SqlDbType.VarChar,30).Value=tableName
+   cmd.Parameters.Add("@BackupBucketsJson",SqlDbType.NVarChar,-1).Value=CreateJsonSerializer().Serialize(body("buckets"))
+   Using rd=cmd.ExecuteReader()
+    While rd.Read()
+     Dim b As New Dictionary(Of String,Object)()
+     b("bucketId")=Convert.ToInt32(rd("BucketId"))
+     b("liveRowCount")=Convert.ToInt64(rd("LiveRowCount"))
+     b("backupRowCount")=Convert.ToInt64(rd("BackupRowCount"))
+     mismatchedBuckets.Add(b)
+    End While
+   End Using
+  End Using
+  Return New With {.ok=True,.verificationId=vId.ToString(),.thAkdk=thAkdk,.tableName=tableName,.mismatchedBuckets=mismatchedBuckets}
+ End Function
+
+ Private Function CompareBucketRows(cn As SqlConnection,apiKey As String,body As Dictionary(Of String,Object)) As Object
+  Dim vId As Guid : If Not Guid.TryParse(GetValue(body,"verificationId"),vId) Then Throw New HttpException(400,"VerificationId tidak valid.")
+  Dim thAkdk=GetValue(body,"thAkdk").Trim()
+  If Not IsAcademicPeriod(thAkdk) Then Throw New HttpException(400,"Tahun Akademik tidak valid.")
+  Dim tableName=GetValue(body,"tableName").Trim().ToLowerInvariant()
+  If Not body.ContainsKey("bucketIds") OrElse Not body.ContainsKey("rows") Then Throw New HttpException(400,"Payload baris bucket tidak lengkap.")
+  Using cmd As New SqlCommand("dbo.sp_AgentCompareBucketRows",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.CommandTimeout=300
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   cmd.Parameters.Add("@VerificationId",SqlDbType.UniqueIdentifier).Value=vId
+   cmd.Parameters.Add("@ThAkdk",SqlDbType.Char,5).Value=thAkdk
+   cmd.Parameters.Add("@TableName",SqlDbType.VarChar,30).Value=tableName
+   cmd.Parameters.Add("@BucketIdsJson",SqlDbType.NVarChar,-1).Value=CreateJsonSerializer().Serialize(body("bucketIds"))
+   cmd.Parameters.Add("@BackupRowsJson",SqlDbType.NVarChar,-1).Value=CreateJsonSerializer().Serialize(body("rows"))
+   Using rd=cmd.ExecuteReader()
+    If rd.Read() Then
+     Return New With {.ok=True,.diffRows=Convert.ToInt32(rd("DiffRows")),.missingInBackup=Convert.ToInt32(rd("MissingInBackup")),.extraInBackup=Convert.ToInt32(rd("ExtraInBackup")),.contentMismatch=Convert.ToInt32(rd("ContentMismatch"))}
+    End If
+   End Using
+  End Using
+  Throw New HttpException(500,"Perbandingan baris bucket tidak menghasilkan status.")
+ End Function
+
+ Private Function CompleteContentVerification(cn As SqlConnection,apiKey As String,body As Dictionary(Of String,Object)) As Object
+  Dim vId As Guid : If Not Guid.TryParse(GetValue(body,"verificationId"),vId) Then Throw New HttpException(400,"VerificationId tidak valid.")
+  Dim okFlag=Not String.Equals(GetValue(body,"success"),"false",StringComparison.OrdinalIgnoreCase)
+  Dim errMsg=GetValue(body,"errorMessage")
+  Using cmd As New SqlCommand("dbo.sp_AgentCompleteContentVerification",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.CommandTimeout=120
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   cmd.Parameters.Add("@VerificationId",SqlDbType.UniqueIdentifier).Value=vId
+   cmd.Parameters.Add("@Success",SqlDbType.Bit).Value=okFlag
+   cmd.Parameters.Add("@ErrorMessage",SqlDbType.NVarChar,2000).Value=If(String.IsNullOrWhiteSpace(errMsg),CType(DBNull.Value,Object),errMsg)
+   Using rd=cmd.ExecuteReader()
+    If rd.Read() Then
+     Return New With {.ok=True,.verificationId=rd("VerificationId").ToString(),.status=DbText(rd,"Status"),.matchedTables=Convert.ToInt32(rd("MatchedTables")),.mismatchedTables=Convert.ToInt32(rd("MismatchedTables")),.totalDiffRows=Convert.ToInt32(rd("TotalDiffRows")),.message=DbText(rd,"ProgressMessage")}
+    End If
+   End Using
+  End Using
+  Throw New HttpException(500,"Penyelesaian verifikasi isi tidak menghasilkan status.")
  End Function
 
  Private Function DbText(rd As SqlDataReader,name As String) As String

@@ -15,6 +15,46 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
 <script runat="server">
     Protected IsStaffDashboard As Boolean = False
     Protected ActiveJobCount As Integer = 0
+    Protected LiveBioVal As Long = 0, LiveRegVal As Long = 0, LiveKrsVal As Long = 0, LiveAbsVal As Long = 0
+    Protected ArcBioVal As Long = 0, ArcRegVal As Long = 0, ArcKrsVal As Long = 0, ArcAbsVal As Long = 0
+    Protected SizeLiveMb As Double = 0.0, SizeBackupMb As Double = 0.0
+    Protected TotalPeriodsCount As Integer = 0, VerifiedPeriodsCount As Integer = 0, MismatchPeriodsCount As Integer = 0, UnverifiedPeriodsCount As Integer = 0
+    Protected SyncRatePercent As Double = 100.0
+    Protected InventoryTable As DataTable = Nothing
+    Protected LatestContentDiffs As DataTable = Nothing
+    Protected ContentMismatchTotalRows As Integer = 0
+    Protected TotalLiveRows As Long = 0, TotalBackupRows As Long = 0
+    Protected BackupCoveragePercent As Double = 0.0
+
+    Public Class EarlyWarningItem
+        Public Property Severity As String
+        Public Property Title As String
+        Public Property Description As String
+        Public Property ActionText As String
+        Public Property ActionUrl As String
+        Public Property ModalTarget As String
+        Public Property IconClass As String
+    End Class
+
+    Protected EarlyWarnings As New List(Of EarlyWarningItem)()
+    Protected CriticalWarningCount As Integer = 0
+    Protected WarningAlertCount As Integer = 0
+
+    ' =========================================================================================
+    ' FORMAT NOMOR RINGKAS (COMPACT NUMBER FORMAT)
+    ' Format jutaan menjadi ringkas (misal: 11.6jt) sesuai arahan Kepala PUSDATIN
+    ' =========================================================================================
+    Protected Function FormatCompactNumber(val As Long) As String
+        If val >= 1000000000L Then
+            Return (CDbl(val) / 1000000000.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) & "M"
+        ElseIf val >= 1000000L Then
+            Return (CDbl(val) / 1000000.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) & "jt"
+        ElseIf val >= 1000L Then
+            Return (CDbl(val) / 1000.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) & "rb"
+        Else
+            Return val.ToString("N0")
+        End If
+    End Function
 
     ' =========================================================================================
     ' SIKLUS HIDUP KONTROL: Page_Load
@@ -31,7 +71,15 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
             If Request.QueryString("ajax_poll") <> "1" Then
                 LoadDatabaseStats()
                 LoadInventorySummary()
+                LoadEarlyWarnings()
                 CheckRedirectNotifications()
+            End If
+        Else
+            ' Pada PostBack (paging/verifikasi), pastikan variabel statistik tetap terisi untuk render chart & drill-down
+            If Request.QueryString("ajax_poll") <> "1" Then
+                LoadDatabaseStats()
+                LoadInventorySummary()
+                LoadEarlyWarnings()
             End If
         End If
     End Sub
@@ -107,12 +155,11 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
             litServiceStatus.Text="<span class='monitor-status monitor-status-" & serviceState.CssClass & "'><i class='fa " & If(serviceState.IsReady,"fa-check-circle","fa-exclamation-circle") & "'></i>" & Server.HtmlEncode(serviceState.StatusText) & "</span>"
             litAgentName.Text=Server.HtmlEncode(serviceState.AgentName)
             litLastHeartbeat.Text=If(serviceState.LastSeenAt.HasValue,serviceState.LastSeenAt.Value.ToString("dd MMM yyyy HH:mm:ss"),"Belum pernah terhubung")
-            pnlAgentMessage.Visible=Not serviceState.IsReady
+            pnlAgentMessage.Visible=False
             litAgentMessage.Text=If(serviceState.IsReady,"",Server.HtmlEncode(serviceState.LastMessage))
 
             Dim ds As New DataSet()
             Dim sql="SELECT TOP(1) IsEnabled,Frequency,CutoffThAkdk,NextRunAt,ISNULL(SelectionMode,'UP_TO') SelectionMode FROM dbo.BackupJobConfiguration WHERE ConfigurationId=1;" & _
-                "WITH Latest AS(SELECT OperationType,Status,CreatedAt,CompletedAt,ROW_NUMBER() OVER(PARTITION BY OperationType ORDER BY CreatedAt DESC) rn FROM dbo.BackupTransferJob) SELECT OperationType,Status,CreatedAt,CompletedAt FROM Latest WHERE rn=1;" & _
                 "SELECT TOP(5) JobId,OperationType,Status,ProcessedStudents,TotalStudents,CreatedAt,ProgressMessage FROM dbo.BackupTransferJob WHERE Status IN('WAITING','CLAIMED','TRANSFERRING') ORDER BY CreatedAt;"
             Using cn As New SqlConnection(connstringLive),ad As New SqlDataAdapter(sql,cn)
                 ad.Fill(ds)
@@ -131,19 +178,7 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
                 litAutomaticFrequency.Text="-":litAutomaticScope.Text="-":litNextSchedule.Text="-"
             End If
 
-            litLastBackup.Text="Belum ada proses":litLastRestore.Text="Belum ada proses":litLastExport.Text="Belum ada proses"
-            If ds.Tables.Count>1 Then
-                For Each row As DataRow In ds.Tables(1).Rows
-                    Dim summary=RecentProcessText(row)
-                    Select Case row("OperationType").ToString().Trim().ToUpperInvariant()
-                        Case "BACKUP":litLastBackup.Text=summary
-                        Case "RESTORE":litLastRestore.Text=summary
-                        Case "EXPORT":litLastExport.Text=summary
-                    End Select
-                Next
-            End If
-
-            Dim active As DataTable = If(ds.Tables.Count > 2, ds.Tables(2), New DataTable())
+            Dim active As DataTable = If(ds.Tables.Count > 1, ds.Tables(1), New DataTable())
             If active.Columns.Count > 0 Then
                 active.Columns.Add("OperationLabel", GetType(String))
                 active.Columns.Add("StatusLabel", GetType(String))
@@ -190,16 +225,14 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
                 Next
             End If
             ActiveJobCount = active.Rows.Count
-            gvActiveDashboard.DataSource = active
-            gvActiveDashboard.DataBind()
             litActiveProcessCount.Text = ActiveJobCount.ToString("N0")
             litDashboardRefresh.Text = ""
         Catch ex As Exception
             litMonitoringMessage.Text="<div class='alert alert-warning'><strong>Ringkasan pemantauan belum dapat dimuat.</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
             litServiceStatus.Text="<span class='monitor-status monitor-status-danger'>Belum siap</span>"
-            litAgentName.Text="-":litLastHeartbeat.Text="-":litAgentMessage.Text="Status belum tersedia.":pnlAgentMessage.Visible=True
+            litAgentName.Text="-":litLastHeartbeat.Text="-":litAgentMessage.Text="Status belum tersedia.":pnlAgentMessage.Visible=False
             litAutomaticStatus.Text="<span class='monitor-status monitor-status-neutral'>-</span>":litAutomaticFrequency.Text="-":litAutomaticScope.Text="-":litNextSchedule.Text="-"
-            litLastBackup.Text="-":litLastRestore.Text="-":litLastExport.Text="-":litActiveProcessCount.Text="0"
+            litActiveProcessCount.Text="0"
             litDashboardRefresh.Text=""
         End Try
     End Sub
@@ -255,11 +288,6 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
         End Select
     End Function
 
-    Private Function RecentProcessText(row As DataRow) As String
-        Dim whenValue=If(row.IsNull("CompletedAt"),Convert.ToDateTime(row("CreatedAt")),Convert.ToDateTime(row("CompletedAt")))
-        Return whenValue.ToString("dd MMM yyyy HH:mm") & " · " & JobStatusText(row("Status").ToString())
-    End Function
-
     Private Sub LoadDatabaseStats()
         Try
             ' Statistik fisik memakai metadata partisi, tanpa scan seluruh tabel pada setiap polling.
@@ -284,8 +312,10 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
             Dim arcBio As Long=StatLong(backupStats,"bioRows"),arcReg As Long=StatLong(backupStats,"regRows"),arcKrs As Long=StatLong(backupStats,"krsRows"),arcAbs As Long=StatLong(backupStats,"absRows")
             Dim backupSize As Double=StatDouble(backupStats,"sizeMb")
             Dim hasBackupStats As Boolean=backupStats IsNot Nothing AndAlso backupStats.ContainsKey("bioRows")
-            litSizeLive.Text=FormatDatabaseSize(sizeLive)
-            litSizeBackup.Text=If(hasBackupStats AndAlso backupSize >= 0, FormatDatabaseSize(backupSize), "-")
+            Dim hasBackupSize As Boolean = hasBackupStats AndAlso backupSize >= 0
+            litSizeLive.Text = FormatSizeSuffix(sizeLive)
+            litSizeBackup.Text = If(hasBackupSize, FormatSizeSuffix(backupSize), "")
+            litSizeTotal.Text = If(hasBackupSize, FormatSizeSuffix(sizeLive + backupSize), "")
             litLiveBio.Text=String.Format("{0:N0}",liveBio):litLiveReg.Text=String.Format("{0:N0}",liveReg):litLiveKrs.Text=String.Format("{0:N0}",liveKrs):litLiveAbs.Text=String.Format("{0:N0}",liveAbs)
             litArcBio.Text=If(hasBackupStats,String.Format("{0:N0}",arcBio),"-"):litArcReg.Text=If(hasBackupStats,String.Format("{0:N0}",arcReg),"-"):litArcKrs.Text=If(hasBackupStats,String.Format("{0:N0}",arcKrs),"-"):litArcAbs.Text=If(hasBackupStats,String.Format("{0:N0}",arcAbs),"-")
             litTotalBio.Text=If(hasBackupStats,String.Format("{0:N0}",liveBio+arcBio),"-"):litTotalReg.Text=If(hasBackupStats,String.Format("{0:N0}",liveReg+arcReg),"-"):litTotalKrs.Text=If(hasBackupStats,String.Format("{0:N0}",liveKrs+arcKrs),"-"):litTotalAbs.Text=If(hasBackupStats,String.Format("{0:N0}",liveAbs+arcAbs),"-")
@@ -294,9 +324,30 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
             litLiveCount.Text=String.Format("{0:N0}",totalLive)
             litBackupCount.Text=If(hasBackupStats,String.Format("{0:N0}",totalBackup),"-")
             litTotalCount.Text=If(hasBackupStats,String.Format("{0:N0}",totalLive+totalBackup),"-")
+
+            ' Simpan nilai statistik fisik ke properti Protected untuk rendering visual Chart.js
+            LiveBioVal = liveBio
+            LiveRegVal = liveReg
+            LiveKrsVal = liveKrs
+            LiveAbsVal = liveAbs
+            ArcBioVal = arcBio
+            ArcRegVal = arcReg
+            ArcKrsVal = arcKrs
+            ArcAbsVal = arcAbs
+            SizeLiveMb = sizeLive
+            SizeBackupMb = If(hasBackupSize, backupSize, 0.0)
+
+            TotalLiveRows = totalLive
+            TotalBackupRows = totalBackup
+            If TotalLiveRows > 0 Then
+                BackupCoveragePercent = Math.Round((CDbl(TotalBackupRows) / CDbl(TotalLiveRows)) * 100.0, 1)
+            Else
+                BackupCoveragePercent = 0.0
+            End If
         Catch ex As Exception
             System.Diagnostics.Trace.TraceError("Backup Data dashboard statistics: {0}",ex)
-            litSizeLive.Text="-":litSizeBackup.Text="-"
+            TotalLiveRows = 0: TotalBackupRows = 0: BackupCoveragePercent = 0.0
+            litSizeLive.Text="":litSizeBackup.Text="":litSizeTotal.Text=""
             litLiveBio.Text="-":litLiveReg.Text="-":litLiveKrs.Text="-":litLiveAbs.Text="-"
             litArcBio.Text="-":litArcReg.Text="-":litArcKrs.Text="-":litArcAbs.Text="-"
             litTotalBio.Text="-":litTotalReg.Text="-":litTotalKrs.Text="-":litTotalAbs.Text="-"
@@ -333,597 +384,907 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
         End If
     End Function
 
+    Private Function FormatSizeSuffix(sizeMb As Double) As String
+        Dim formatted As String = FormatDatabaseSize(sizeMb)
+        If String.IsNullOrEmpty(formatted) OrElse formatted = "-" Then Return ""
+        Return " <span style='font-weight: 600; font-size: 12px;'>(" & formatted & ")</span>"
+    End Function
+
     Private Function GetInventorySummary() As DataTable
-        Dim data As New DataTable()
-        Dim sql As String = "SELECT p.ThAkdk, p.StudentCount AS BackupStudents, ISNULL(p.LiveStudentCount,0) AS LiveStudentCount, p.LatestStudentCount, ISNULL(p.VerificationStatus,'UNVERIFIED') AS VerificationStatus, p.VerifiedAt, p.UpdatedAt FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 ORDER BY p.ThAkdk DESC"
-        Using cn As New SqlConnection(connstringLive)
-            Using cmd As New SqlCommand(sql, cn)
-                Using ad As New SqlDataAdapter(cmd)
-                    ad.Fill(data)
-                End Using
-            End Using
-        End Using
-        Return data
+        Return GetInventorySummaryData()
     End Function
 
     Private Sub LoadInventorySummary()
-        Dim data = GetInventorySummary()
-        If gvPeriodInventory.AllowPaging AndAlso data.Rows.Count > 0 Then
-            Dim maxPage = (data.Rows.Count - 1) \ gvPeriodInventory.PageSize
-            If gvPeriodInventory.PageIndex > maxPage Then
-                gvPeriodInventory.PageIndex = maxPage
+        InventoryTable = GetInventorySummary()
+        If InventoryTable Is Nothing Then InventoryTable = New DataTable()
+        
+        ' Hitung ringkasan integritas untuk indikator KPI dan grafik donat
+        TotalPeriodsCount = InventoryTable.Rows.Count
+        VerifiedPeriodsCount = 0
+        MismatchPeriodsCount = 0
+        UnverifiedPeriodsCount = 0
+        ContentMismatchTotalRows = 0
+        For Each row As DataRow In InventoryTable.Rows
+            Dim vStatus As String = If(IsDBNull(row("VerificationStatus")), "UNVERIFIED", row("VerificationStatus").ToString().Trim().ToUpperInvariant())
+            Dim cStatus As String = If(InventoryTable.Columns.Contains("ContentStatus") AndAlso Not IsDBNull(row("ContentStatus")), row("ContentStatus").ToString().Trim().ToUpperInvariant(), "UNVERIFIED")
+            Dim cDiff As Integer = If(InventoryTable.Columns.Contains("ContentMismatchCount") AndAlso Not IsDBNull(row("ContentMismatchCount")), Convert.ToInt32(row("ContentMismatchCount")), 0)
+            ContentMismatchTotalRows += cDiff
+            If vStatus = "MISMATCH" OrElse cStatus = "CONTENT_MISMATCH" Then
+                MismatchPeriodsCount += 1
+            ElseIf vStatus = "VERIFIED" OrElse vStatus = "ARCHIVED" Then
+                VerifiedPeriodsCount += 1
+            Else
+                UnverifiedPeriodsCount += 1
             End If
+        Next
+        LatestContentDiffs = GetContentVerificationDiffRows("", 50)
+        If TotalPeriodsCount > 0 Then
+            SyncRatePercent = Math.Round((CDbl(VerifiedPeriodsCount) / CDbl(TotalPeriodsCount)) * 100.0, 1)
+        Else
+            SyncRatePercent = 100.0
         End If
-        gvPeriodInventory.DataSource = data
-        gvPeriodInventory.DataBind()
     End Sub
 
-    Protected Sub gvPeriodInventory_PageIndexChanging(sender As Object, e As GridViewPageEventArgs)
-        gvPeriodInventory.PageIndex = e.NewPageIndex
-        LoadInventorySummary()
-    End Sub
+    ' =========================================================================================
+    ' EARLY WARNING SYSTEM (EWS)
+    ' Mengevaluasi 6 indikator risiko operasional secara proaktif (Monitor -> Analyze -> Detail).
+    ' =========================================================================================
+    Private Sub LoadEarlyWarnings()
+        EarlyWarnings.Clear()
+        CriticalWarningCount = 0
+        WarningAlertCount = 0
 
-    Protected Sub btnCheckVerification_Click(sender As Object, e As EventArgs)
         Try
+            ' 1. Cek Kesiapan & Heartbeat Agen Backup (Critical)
+            Dim serviceState = ReadBackupServiceState()
+            If Not serviceState.IsReady Then
+                EarlyWarnings.Add(New EarlyWarningItem() With {
+                    .Severity = "critical",
+                    .IconClass = "fa-plug",
+                    .Title = "Agen Backup Offline / Belum Siap",
+                    .Description = If(String.IsNullOrWhiteSpace(serviceState.Description), "Layanan agen backup belum terhubung.", serviceState.Description),
+                    .ActionText = If(IsStaffDashboard, "Cek Antrean", ""),
+                    .ActionUrl = If(IsStaffDashboard, GetTabUrl("riwayat", "active"), "")
+                })
+            End If
+
             Using cn As New SqlConnection(connstringLive)
-                Using cmd As New SqlCommand("dbo.sp_VerifyBackupPeriodInventory", cn)
-                    cmd.CommandType = CommandType.StoredProcedure
-                    cmd.Parameters.Add("@ThAkdk", SqlDbType.Char, 5).Value = DBNull.Value
-                    cn.Open()
-                    cmd.ExecuteNonQuery()
+                cn.Open()
+
+                ' 2. Cek Antrean Pekerjaan Macet > 15 Menit (Critical)
+                Dim sqlStuck As String = "SELECT TOP(1) JobId, OperationType, CreatedAt FROM dbo.BackupTransferJob WHERE Status IN ('WAITING','CLAIMED','TRANSFERRING') AND CreatedAt < DATEADD(MINUTE, -15, GETDATE()) ORDER BY CreatedAt ASC"
+                Using cmd As New SqlCommand(sqlStuck, cn)
+                    Using rd = cmd.ExecuteReader()
+                        If rd.Read() Then
+                            Dim stuckId As Integer = Convert.ToInt32(rd("JobId"))
+                            Dim stuckOp As String = OperationText(rd("OperationType").ToString())
+                            Dim stuckSince As DateTime = Convert.ToDateTime(rd("CreatedAt"))
+                            EarlyWarnings.Add(New EarlyWarningItem() With {
+                                .Severity = "critical",
+                                .IconClass = "fa-hourglass-end",
+                                .Title = "Antrean Proses Terindikasi Macet",
+                                .Description = String.Format("Job #{0} ({1}) tertahan sejak {2:dd MMM HH:mm} (lebih dari 15 menit).", stuckId, stuckOp, stuckSince),
+                                .ActionText = If(IsStaffDashboard, "Kelola Antrean", ""),
+                                .ActionUrl = If(IsStaffDashboard, GetTabUrl("riwayat", "active"), "")
+                            })
+                        End If
+                    End Using
+                End Using
+
+                ' 3. Cek Kegagalan Backup Terakhir dalam 24 Jam (Critical)
+                Dim sqlLastBackup As String = "SELECT TOP(1) JobId, Status, FinishedAt FROM dbo.BackupTransferJob WHERE OperationType='BACKUP' AND Status IN ('SUCCESS','FAILED') AND FinishedAt >= DATEADD(HOUR, -24, GETDATE()) ORDER BY FinishedAt DESC"
+                Using cmd As New SqlCommand(sqlLastBackup, cn)
+                    Using rd = cmd.ExecuteReader()
+                        If rd.Read() AndAlso rd("Status").ToString().Trim().ToUpperInvariant() = "FAILED" Then
+                            Dim failId As Integer = Convert.ToInt32(rd("JobId"))
+                            Dim failAt As DateTime = Convert.ToDateTime(rd("FinishedAt"))
+                            EarlyWarnings.Add(New EarlyWarningItem() With {
+                                .Severity = "critical",
+                                .IconClass = "fa-times-circle",
+                                .Title = "Proses Backup Terakhir Gagal",
+                                .Description = String.Format("Job backup #{0} gagal diselesaikan pada {1:dd MMM yyyy HH:mm}.", failId, failAt),
+                                .ActionText = If(IsStaffDashboard, "Lihat Log", ""),
+                                .ActionUrl = If(IsStaffDashboard, GetTabUrl("riwayat", "history"), "")
+                            })
+                        End If
+                    End Using
+                End Using
+
+                ' 4. Cek Status Jadwal Backup Otomatis (Warning)
+                Dim sqlSched As String = "SELECT TOP(1) IsEnabled, NextRunAt FROM dbo.BackupJobConfiguration WHERE ConfigurationId=1"
+                Using cmd As New SqlCommand(sqlSched, cn)
+                    Using rd = cmd.ExecuteReader()
+                        Dim isEnabled As Boolean = False
+                        Dim nextRun As Nullable(Of DateTime) = Nothing
+                        If rd.Read() Then
+                            isEnabled = Convert.ToBoolean(rd("IsEnabled"))
+                            If Not rd.IsDBNull(rd.GetOrdinal("NextRunAt")) Then nextRun = Convert.ToDateTime(rd("NextRunAt"))
+                        End If
+                        If Not isEnabled Then
+                            EarlyWarnings.Add(New EarlyWarningItem() With {
+                                .Severity = "warning",
+                                .IconClass = "fa-calendar-times-o",
+                                .Title = "Jadwal Backup Otomatis Nonaktif (OFF)",
+                                .Description = "Pencadangan berkala belum diaktifkan. Data baru tidak disalin secara otomatis.",
+                                .ActionText = If(IsStaffDashboard, "Atur Jadwal", ""),
+                                .ActionUrl = If(IsStaffDashboard, GetTabUrl("backup", "auto"), "")
+                            })
+                        ElseIf nextRun.HasValue AndAlso nextRun.Value < DateTime.Now.AddMinutes(-30) Then
+                            EarlyWarnings.Add(New EarlyWarningItem() With {
+                                .Severity = "warning",
+                                .IconClass = "fa-clock-o",
+                                .Title = "Jadwal Backup Otomatis Terlewat",
+                                .Description = String.Format("Jadwal eksekusi ({0:dd MMM HH:mm}) sudah terlewat dan menunggu pemicu.", nextRun.Value),
+                                .ActionText = If(IsStaffDashboard, "Periksa Jadwal", ""),
+                                .ActionUrl = If(IsStaffDashboard, GetTabUrl("backup", "auto"), "")
+                            })
+                        End If
+                    End Using
+                End Using
+
+                ' 5. Cek Selisih Integritas Data per Periode (Warning)
+                If MismatchPeriodsCount > 0 Then
+                    EarlyWarnings.Add(New EarlyWarningItem() With {
+                        .Severity = "warning",
+                        .IconClass = "fa-shield",
+                        .Title = String.Format("{0} Periode Akademik Memiliki Selisih Data", MismatchPeriodsCount),
+                        .Description = "Terdapat perbedaan jumlah mahasiswa atau isi baris data (SHA-256) antara Database Aktif dan Database Cadangan.",
+                        .ActionText = "Lihat Rincian",
+                        .ModalTarget = "#modalIntegrityDrilldown"
+                    })
+                End If
+
+                ' 6. Cek Pembaruan Arsip Fisik .BAK > 7 Hari (Warning)
+                Dim sqlExport As String = "SELECT MAX(FinishedAt) FROM dbo.BackupTransferJob WHERE OperationType='EXPORT' AND Status='SUCCESS'"
+                Using cmd As New SqlCommand(sqlExport, cn)
+                    Dim objLastExport = cmd.ExecuteScalar()
+                    If objLastExport Is Nothing OrElse IsDBNull(objLastExport) Then
+                        EarlyWarnings.Add(New EarlyWarningItem() With {
+                            .Severity = "warning",
+                            .IconClass = "fa-file-archive-o",
+                            .Title = "Belum Ada Arsip Berkas .BAK",
+                            .Description = "Belum tercatat ekspor file .BAK yang berhasil sebagai cadangan arsip fisik.",
+                            .ActionText = If(IsStaffDashboard, "Ekspor .BAK", ""),
+                            .ActionUrl = If(IsStaffDashboard, GetTabUrl("ekspor"), "")
+                        })
+                    ElseIf Convert.ToDateTime(objLastExport) < DateTime.Now.AddDays(-7) Then
+                        Dim lastExp As DateTime = Convert.ToDateTime(objLastExport)
+                        EarlyWarnings.Add(New EarlyWarningItem() With {
+                            .Severity = "warning",
+                            .IconClass = "fa-file-archive-o",
+                            .Title = "Arsip Berkas .BAK Belum Diperbarui (> 7 Hari)",
+                            .Description = String.Format("Ekspor file .BAK terakhir berhasil pada {0:dd MMM yyyy}.", lastExp),
+                            .ActionText = If(IsStaffDashboard, "Ekspor .BAK", ""),
+                            .ActionUrl = If(IsStaffDashboard, GetTabUrl("ekspor"), "")
+                        })
+                    End If
                 End Using
             End Using
-            LoadInventorySummary()
-            litMonitoringMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Verifikasi Selesai.</strong> Data inventaris per periode telah diperiksa terhadap data aktif database saat ini.</div>"
+
+            For Each item As EarlyWarningItem In EarlyWarnings
+                If item.Severity = "critical" Then
+                    CriticalWarningCount += 1
+                Else
+                    WarningAlertCount += 1
+                End If
+            Next
         Catch ex As Exception
-            litMonitoringMessage.Text = "<div class='alert alert-danger alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><strong>Gagal verifikasi data:</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
+            System.Diagnostics.Trace.TraceWarning("LoadEarlyWarnings error: {0}", ex.Message)
         End Try
     End Sub
 
-    Protected Sub gvPeriodInventory_RowCommand(sender As Object, e As GridViewCommandEventArgs)
-        Dim targetTa As String = Convert.ToString(e.CommandArgument).Trim()
-        If String.IsNullOrWhiteSpace(targetTa) Then Return
-
-        If e.CommandName = "SyncPeriod" Then
-            Try
-                If Not IsBackupStaff() Then
-                    Throw New ApplicationException("Hanya staf operator backup yang berhak menjalankan sinkronisasi data.")
-                End If
-                EnsureBackupServiceReady(ReadBackupServiceState(), "Sinkronisasi backup")
-                Using cn As New SqlConnection(connstringLive)
-                    Using cmd As New SqlCommand("dbo.sp_CreateBackupTransferJob", cn)
-                        cmd.CommandType = CommandType.StoredProcedure
-                        cmd.Parameters.Add("@CutoffThAkdk", SqlDbType.Char, 5).Value = targetTa
-                        cmd.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
-                        cmd.Parameters.Add("@TriggerSource", SqlDbType.VarChar, 10).Value = "MANUAL"
-                        cmd.Parameters.Add("@SelectionMode", SqlDbType.VarChar, 10).Value = "SINGLE"
-                        cmd.Parameters.Add("@StartThAkdk", SqlDbType.Char, 5).Value = DBNull.Value
-                        cmd.Parameters.Add("@SelectedTables", SqlDbType.VarChar, 100).Value = "tbio01,treg,tkrs06,t_absensi14"
-                        cn.Open()
-                        Using rd = cmd.ExecuteReader()
-                            If Not rd.Read() Then Throw New ApplicationException("Pembuatan job sinkronisasi tidak menghasilkan status.")
-                        End Using
-                    End Using
-                End Using
-                LoadMonitoringOverview()
-                LoadInventorySummary()
-                ScriptManager.RegisterStartupScript(Me, Me.GetType(), "ScrollToActiveSync", "setTimeout(function(){ var el = document.getElementById('panelActiveProcesses'); if(el) { el.scrollIntoView({behavior:'smooth', block:'center'}); el.style.transition='box-shadow 0.4s ease, border-color 0.4s ease'; el.style.boxShadow='0 0 0 4px rgba(160, 22, 38, 0.25)'; el.style.borderColor='#A01626'; setTimeout(function(){ el.style.boxShadow=''; el.style.borderColor=''; }, 2200); } }, 250);", True)
-                litMonitoringMessage.Text = "<div class='alert alert-success alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Job Sinkronisasi Backup Berhasil Dibuat!</strong> Antrean backup untuk Tahun Akademik <strong>" & Server.HtmlEncode(targetTa) & "</strong> telah berhasil dibuat. Agent akan memproses data.</div>"
-            Catch ex As Exception
-                litMonitoringMessage.Text = "<div class='alert alert-danger alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><strong>Sinkronisasi Gagal:</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
-            End Try
-        ElseIf e.CommandName = "RestorePeriod" Then
-            Try
-                If Not IsBackupStaff() Then
-                    Throw New ApplicationException("Hanya staf operator backup yang berhak menjalankan pemulihan data.")
-                End If
-                EnsureBackupServiceReady(ReadBackupServiceState(), "Pemulihan data")
-                Using cn As New SqlConnection(connstringLive)
-                    Using cmd As New SqlCommand("dbo.sp_CreateRestoreTransferJob", cn)
-                        cmd.CommandType = CommandType.StoredProcedure
-                        cmd.Parameters.Add("@StudentNim", SqlDbType.Char, 9).Value = DBNull.Value
-                        cmd.Parameters.Add("@ThAkdkList", SqlDbType.NVarChar, -1).Value = targetTa
-                        cmd.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
-                        cmd.Parameters.Add("@ExpectedStudents", SqlDbType.Int).Value = DBNull.Value
-                        cmd.Parameters.Add("@SelectedTables", SqlDbType.VarChar, 100).Value = "tbio01,treg,tkrs06,t_absensi14"
-                        cn.Open()
-                        Using rd = cmd.ExecuteReader()
-                            If Not rd.Read() Then Throw New ApplicationException("Pembuatan job pemulihan tidak menghasilkan status.")
-                        End Using
-                    End Using
-                End Using
-                LoadMonitoringOverview()
-                LoadInventorySummary()
-                ScriptManager.RegisterStartupScript(Me, Me.GetType(), "ScrollToActiveRestore", "setTimeout(function(){ var el = document.getElementById('panelActiveProcesses'); if(el) { el.scrollIntoView({behavior:'smooth', block:'center'}); el.style.transition='box-shadow 0.4s ease, border-color 0.4s ease'; el.style.boxShadow='0 0 0 4px rgba(160, 22, 38, 0.25)'; el.style.borderColor='#A01626'; setTimeout(function(){ el.style.boxShadow=''; el.style.borderColor=''; }, 2200); } }, 250);", True)
-                litMonitoringMessage.Text = "<div class='alert alert-success alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Job Pemulihan Berhasil Dibuat!</strong> Antrean pemulihan data untuk Tahun Akademik <strong>" & Server.HtmlEncode(targetTa) & "</strong> telah berhasil dibuat. Agent akan memulihkan data ke database aktif.</div>"
-            Catch ex As Exception
-                litMonitoringMessage.Text = "<div class='alert alert-danger alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><strong>Pemulihan Gagal:</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
-            End Try
-        End If
-    End Sub
-
-
-
-    Private Function CanSyncBackup(statusObj As Object, liveObj As Object, backupObj As Object) As Boolean
-        If Not IsStaffDashboard Then Return False
-        Dim status = If(statusObj Is Nothing OrElse IsDBNull(statusObj), "", statusObj.ToString().Trim().ToUpperInvariant())
-        Dim liveCount = If(liveObj Is Nothing OrElse IsDBNull(liveObj), 0, Convert.ToInt32(liveObj))
-        Dim backupCount = If(backupObj Is Nothing OrElse IsDBNull(backupObj), 0, Convert.ToInt32(backupObj))
-        Return (status = "MISMATCH" AndAlso liveCount > backupCount)
-    End Function
-
-    Private Function CanRestorePeriod(statusObj As Object, liveObj As Object, backupObj As Object) As Boolean
-        If Not IsStaffDashboard Then Return False
-        Dim status = If(statusObj Is Nothing OrElse IsDBNull(statusObj), "", statusObj.ToString().Trim().ToUpperInvariant())
-        Dim liveCount = If(liveObj Is Nothing OrElse IsDBNull(liveObj), 0, Convert.ToInt32(liveObj))
-        Dim backupCount = If(backupObj Is Nothing OrElse IsDBNull(backupObj), 0, Convert.ToInt32(backupObj))
-        Return (status = "ARCHIVED") OrElse (status = "MISMATCH" AndAlso backupCount > liveCount)
-    End Function
-
-    Private Function RestoreButtonText(liveObj As Object) As String
-        Dim liveCount = If(liveObj Is Nothing OrElse IsDBNull(liveObj), 0, Convert.ToInt32(liveObj))
-        If liveCount = 0 Then
-            Return "<i class='fa fa-history'></i> Pulihkan ke Aktif"
-        Else
-            Return "<i class='fa fa-history'></i> Pulihkan Selisih"
-        End If
-    End Function
-
-    Private Function ManagerActionLabel(statusObj As Object, liveObj As Object, backupObj As Object) As String
-        If IsStaffDashboard Then Return ""
-        Dim status = If(statusObj Is Nothing OrElse IsDBNull(statusObj), "", statusObj.ToString().Trim().ToUpperInvariant())
-        Dim liveCount = If(liveObj Is Nothing OrElse IsDBNull(liveObj), 0, Convert.ToInt32(liveObj))
-        Dim backupCount = If(backupObj Is Nothing OrElse IsDBNull(backupObj), 0, Convert.ToInt32(backupObj))
-        If status = "ARCHIVED" Then
-            Return "<span class='text-info small'><i class='fa fa-archive'></i> Data Terarsip</span>"
-        ElseIf status = "MISMATCH" Then
-            If liveCount > backupCount Then
-                Return "<span class='text-danger small'><i class='fa fa-exclamation-triangle'></i> Perlu Backup</span>"
-            Else
-                Return "<span class='text-danger small'><i class='fa fa-exclamation-triangle'></i> Perlu Pulihkan</span>"
-            End If
-        End If
+    Protected Function GetActionBannerHtml() As String
         Return ""
     End Function
 </script>
 
-<div class="backup-page backup-page-monitoring">
-    <div class="backup-page-header">
-        <div>
-            <span class="backup-page-eyebrow">Pusat kendali</span>
-            <h1>Dashboard Backup Data</h1>
+<div class="backup-page backup-page-monitoring dashboard-single-screen">
+    <!-- DASHBOARD TOP HEADER & QUICK TOOLBAR -->
+    <div class="dashboard-header-compact">
+        <div class="dashboard-title-area">
+            <span class="backup-page-eyebrow">Pusat Kendali Eksekutif</span>
+            <h1 class="dashboard-title">Dashboard Backup Data</h1>
+        </div>
+        <!-- QUICK NAVIGATION TOOLBAR (HORIZONTAL BUTTONS) -->
+        <div class="dashboard-quick-toolbar" role="toolbar" aria-label="Akses Cepat Menu Operasional">
+            <% If IsStaffDashboard Then %>
+            <a href="<%= GetTabUrl("backup") %>" class="btn btn-quick-nav btn-quick-nav-backup" title="Jalankan pencadangan data mahasiswa">
+                <i class="fa fa-database"></i> <span>Backup Data</span>
+            </a>
+            <a href="<%= GetTabUrl("pemulihan") %>" class="btn btn-quick-nav btn-quick-nav-restore" title="Pulihkan data mahasiswa ke database aktif">
+                <i class="fa fa-history"></i> <span>Pemulihan</span>
+            </a>
+            <a href="<%= GetTabUrl("ekspor") %>" class="btn btn-quick-nav btn-quick-nav-export" title="Ekspor database ke file .BAK">
+                <i class="fa fa-file-archive-o"></i> <span>Ekspor .BAK</span>
+            </a>
+            <a href="<%= GetTabUrl("operator") %>" class="btn btn-quick-nav btn-quick-nav-users" title="Kelola hak akses pengguna">
+                <i class="fa fa-users"></i> <span>Pengguna</span>
+            </a>
+            <% End If %>
+            <a href="<%= GetTabUrl("summary") %>" class="btn btn-quick-nav btn-quick-nav-report" title="Lihat laporan ringkasan perbandingan">
+                <i class="fa fa-bar-chart"></i> <span>Laporan</span>
+            </a>
+            <% If IsStaffDashboard Then %>
+            <a href="<%= GetTabUrl("riwayat") %>" class="btn btn-quick-nav btn-quick-nav-history" title="Lihat riwayat proses dan log aktivitas">
+                <i class="fa fa-clock-o"></i> <span>Riwayat Log</span>
+            </a>
+            <% End If %>
         </div>
     </div>
+
+    <!-- FLASH MESSAGES / REFRESH LITERALS -->
     <asp:Literal ID="litMonitoringMessage" runat="server" />
     <asp:Literal ID="litDashboardRefresh" runat="server" />
 
-    <% If IsStaffDashboard Then %>
-    <section class="dashboard-menu-section" aria-labelledby="dashboardOperationalTitle">
-        <h2 id="dashboardOperationalTitle">Operasional</h2>
-        <nav class="dashboard-quick-menu dashboard-quick-menu-operational" aria-label="Menu operasional Backup Data">
-        <a class="dashboard-quick-card dashboard-quick-card-backup" href="index.aspx?tab=backup">
-            <span class="dashboard-quick-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><ellipse cx="12" cy="5" rx="7" ry="3"></ellipse><path d="M5 5v5c0 1.7 3.1 3 7 3s7-1.3 7-3V5"></path><path d="M5 10v5c0 1.7 3.1 3 7 3s7-1.3 7-3v-5"></path><path d="M5 15v4c0 1.7 3.1 3 7 3s7-1.3 7-3v-4"></path></svg>
-            </span>
-            <span class="dashboard-quick-content">
-                <strong>Backup Data</strong>
-            </span>
-            <svg class="dashboard-quick-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"></path></svg>
-        </a>
-        <a class="dashboard-quick-card dashboard-quick-card-restore" href="index.aspx?tab=pemulihan">
-            <span class="dashboard-quick-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><path d="M3 7v6h6"></path><path d="M5.5 17a8 8 0 1 0 .5-10L3 10"></path></svg>
-            </span>
-            <span class="dashboard-quick-content">
-                <strong>Pemulihan Data</strong>
-            </span>
-            <svg class="dashboard-quick-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"></path></svg>
-        </a>
-        <a class="dashboard-quick-card dashboard-quick-card-export" href="index.aspx?tab=ekspor">
-            <span class="dashboard-quick-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><ellipse cx="12" cy="5" rx="7" ry="3"></ellipse><path d="M5 5v5c0 1.7 3.1 3 7 3 1.1 0 2.2-.1 3.1-.3"></path><path d="M5 10v5c0 1.7 3.1 3 7 3"></path><path d="M16 15v6"></path><path d="m13.5 18.5 2.5 2.5 2.5-2.5"></path></svg>
-            </span>
-            <span class="dashboard-quick-content">
-                <strong>Ekspor Database</strong>
-            </span>
-            <svg class="dashboard-quick-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"></path></svg>
-        </a>
-        <a class="dashboard-quick-card dashboard-quick-card-users" href="index.aspx?tab=operator">
-            <span class="dashboard-quick-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><circle cx="9" cy="8" r="3"></circle><path d="M3.5 19c.5-3.2 2.4-5 5.5-5s5 1.8 5.5 5"></path><circle cx="17" cy="9" r="2.5"></circle><path d="M15.5 14.5c2.8-.7 5 .9 5.5 3.5"></path></svg>
-            </span>
-            <span class="dashboard-quick-content">
-                <strong>Pengelola Pengguna</strong>
-            </span>
-            <svg class="dashboard-quick-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"></path></svg>
-        </a>
-        </nav>
-    </section>
+    <!-- LAYER 0: EARLY WARNING SYSTEM (EWS) -->
+    <% If EarlyWarnings.Count = 0 Then %>
+    <div class="ews-banner ews-banner-healthy">
+        <div class="ews-banner-header ews-toggle-btn" role="button" tabindex="0" onclick="$('#ewsHealthyBody').slideToggle(180); $(this).find('.ews-chevron').toggleClass('fa-chevron-down fa-chevron-up');">
+            <div class="ews-banner-title">
+                <i class="fa fa-check-circle"></i>
+                <span><strong>Semua Sistem Normal</strong> &mdash; Agen backup aktif, jadwal otomatis berjalan, dan integritas data terjaga.</span>
+                <span class="ews-badges">
+                    <span class="ews-pill ews-pill-healthy">6/6 Indikator Aman</span>
+                </span>
+            </div>
+            <div class="ews-banner-toggle-label">
+                <span>Lihat Indikator</span>
+                <i class="fa fa-chevron-down ews-chevron"></i>
+            </div>
+        </div>
+        <div id="ewsHealthyBody" class="ews-banner-body" style="display:none;">
+            <div class="ews-item ews-item-healthy">
+                <div class="ews-item-icon"><i class="fa fa-plug"></i></div>
+                <div class="ews-item-content">
+                    <div class="ews-item-title">Koneksi &amp; Heartbeat Agen Backup</div>
+                    <div class="ews-item-desc">Agen terhubung normal dan siap memproses antrean.</div>
+                </div>
+                <div class="ews-item-action"><span class="label label-success">Aman</span></div>
+            </div>
+            <div class="ews-item ews-item-healthy">
+                <div class="ews-item-icon"><i class="fa fa-hourglass-half"></i></div>
+                <div class="ews-item-content">
+                    <div class="ews-item-title">Kelancaran Antrean Proses</div>
+                    <div class="ews-item-desc">Tidak ada antrean yang tertahan lebih dari 15 menit.</div>
+                </div>
+                <div class="ews-item-action"><span class="label label-success">Aman</span></div>
+            </div>
+            <div class="ews-item ews-item-healthy">
+                <div class="ews-item-icon"><i class="fa fa-check-square-o"></i></div>
+                <div class="ews-item-content">
+                    <div class="ews-item-title">Status Backup Terakhir (24 Jam)</div>
+                    <div class="ews-item-desc">Tidak ditemukan kegagalan proses backup dalam 24 jam terakhir.</div>
+                </div>
+                <div class="ews-item-action"><span class="label label-success">Aman</span></div>
+            </div>
+            <div class="ews-item ews-item-healthy">
+                <div class="ews-item-icon"><i class="fa fa-calendar-check-o"></i></div>
+                <div class="ews-item-content">
+                    <div class="ews-item-title">Jadwal Backup Otomatis</div>
+                    <div class="ews-item-desc">Penjadwalan otomatis aktif (ON) dan berjalan sesuai waktu yang ditentukan.</div>
+                </div>
+                <div class="ews-item-action"><span class="label label-success">Aman</span></div>
+            </div>
+            <div class="ews-item ews-item-healthy">
+                <div class="ews-item-icon"><i class="fa fa-shield"></i></div>
+                <div class="ews-item-content">
+                    <div class="ews-item-title">Keselarasan Integritas Data</div>
+                    <div class="ews-item-desc">Tidak ada selisih jumlah mahasiswa antara Database Aktif dan Cadangan.</div>
+                </div>
+                <div class="ews-item-action"><span class="label label-success">Aman</span></div>
+            </div>
+            <div class="ews-item ews-item-healthy">
+                <div class="ews-item-icon"><i class="fa fa-file-archive-o"></i></div>
+                <div class="ews-item-content">
+                    <div class="ews-item-title">Pembaruan Arsip Fisik (.BAK)</div>
+                    <div class="ews-item-desc">Tersedia arsip berkas .BAK yang berhasil dibuat dalam 7 hari terakhir.</div>
+                </div>
+                <div class="ews-item-action"><span class="label label-success">Aman</span></div>
+            </div>
+        </div>
+    </div>
+    <% Else %>
+    <% Dim hasCritical As Boolean = (CriticalWarningCount > 0) %>
+    <div class="ews-banner <%= If(hasCritical, "ews-banner-critical", "ews-banner-warning") %>">
+        <div class="ews-banner-header ews-toggle-btn" role="button" tabindex="0" onclick="$('#ewsDetailsBody').slideToggle(180); $(this).find('.ews-chevron').toggleClass('fa-chevron-down fa-chevron-up');">
+            <div class="ews-banner-title">
+                <i class="fa <%= If(hasCritical, "fa-exclamation-circle", "fa-exclamation-triangle") %>"></i>
+                <strong>Peringatan Dini Sistem (Early Warning)</strong>
+                <span class="ews-badges">
+                    <% If CriticalWarningCount > 0 Then %>
+                        <span class="ews-pill ews-pill-critical"><%= CriticalWarningCount %> Kritis</span>
+                    <% End If %>
+                    <% If WarningAlertCount > 0 Then %>
+                        <span class="ews-pill ews-pill-warning"><%= WarningAlertCount %> Perhatian</span>
+                    <% End If %>
+                </span>
+            </div>
+            <div class="ews-banner-toggle-label">
+                <span>Rincian</span>
+                <i class="fa <%= If(hasCritical, "fa-chevron-up", "fa-chevron-down") %> ews-chevron"></i>
+            </div>
+        </div>
+        <div id="ewsDetailsBody" class="ews-banner-body" style="<%= If(hasCritical, "", "display:none;") %>">
+            <% For Each item As EarlyWarningItem In EarlyWarnings %>
+            <div class="ews-item ews-item-<%= item.Severity %>">
+                <div class="ews-item-icon">
+                    <i class="fa <%= item.IconClass %>"></i>
+                </div>
+                <div class="ews-item-content">
+                    <div class="ews-item-title"><%= Server.HtmlEncode(item.Title) %></div>
+                    <div class="ews-item-desc"><%= Server.HtmlEncode(item.Description) %></div>
+                </div>
+                <% If Not String.IsNullOrEmpty(item.ActionText) Then %>
+                    <div class="ews-item-action">
+                        <% If Not String.IsNullOrEmpty(item.ModalTarget) Then %>
+                            <button type="button" class="btn btn-xs <%= If(item.Severity = "critical", "btn-danger", "btn-warning") %>" data-toggle="modal" data-target="<%= item.ModalTarget %>">
+                                <%= Server.HtmlEncode(item.ActionText) %> <i class="fa fa-angle-right"></i>
+                            </button>
+                        <% ElseIf Not String.IsNullOrEmpty(item.ActionUrl) Then %>
+                            <a href="<%= item.ActionUrl %>" class="btn btn-xs <%= If(item.Severity = "critical", "btn-danger", "btn-warning") %>">
+                                <%= Server.HtmlEncode(item.ActionText) %> <i class="fa fa-angle-right"></i>
+                            </a>
+                        <% End If %>
+                    </div>
+                <% End If %>
+            </div>
+            <% Next %>
+        </div>
+    </div>
     <% End If %>
 
-    <section class="dashboard-menu-section dashboard-monitoring-menu-section" aria-labelledby="dashboardMonitoringTitle">
-        <h2 id="dashboardMonitoringTitle">Pemantauan</h2>
-        <nav class="dashboard-quick-menu dashboard-quick-menu-monitoring" aria-label="Menu pemantauan Backup Data">
-        <a class="dashboard-quick-card" href="index.aspx?tab=summary">
-            <span class="dashboard-quick-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><path d="M4 20V10"></path><path d="M10 20V4"></path><path d="M16 20v-7"></path><path d="M22 20H2"></path></svg>
-            </span>
-            <span class="dashboard-quick-content">
-                <strong>Laporan</strong>
-            </span>
-            <svg class="dashboard-quick-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"></path></svg>
-        </a>
-        <% If IsStaffDashboard Then %>
-        <a class="dashboard-quick-card" href="index.aspx?tab=riwayat">
-            <span class="dashboard-quick-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" focusable="false"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path d="M3 3v5h5"></path><path d="M12 7v5l3 2"></path></svg>
-            </span>
-            <span class="dashboard-quick-content">
-                <strong>Riwayat Proses</strong>
-            </span>
-            <svg class="dashboard-quick-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"></path></svg>
-        </a>
-        <% End If %>
-        </nav>
-    </section>
+    <!-- LAYER 1: KEY PERFORMANCE INDICATORS (KPIs) -->
+    <div class="kpi-grid">
+        <!-- KPI 1: STATUS LAYANAN & AGEN -->
+        <div class="kpi-card kpi-card-service">
+            <div class="kpi-header">
+                <span class="kpi-label"><i class="fa fa-server"></i> Status Agen Backup</span>
+                <asp:Literal ID="litServiceStatus" runat="server" />
+            </div>
+            <div class="kpi-main">
+                <div class="kpi-value-sm" title='<%= litAgentName.Text %>'>
+                    <asp:Literal ID="litAgentName" runat="server" />
+                </div>
+                <div class="kpi-meta text-muted">
+                    Heartbeat: <asp:Literal ID="litLastHeartbeat" runat="server" />
+                </div>
+            </div>
+        </div>
 
-    <div class="monitor-overview-grid">
-        <section class="monitor-panel monitor-service-panel">
-            <div class="monitor-panel-heading"><span><i class="fa fa-server"></i> Status Layanan Backup</span><asp:Literal ID="litServiceStatus" runat="server" /></div>
-            <dl class="monitor-detail-list">
-                <div><dt>Agent utama</dt><dd><asp:Literal ID="litAgentName" runat="server" /></dd></div>
-                <div><dt>Heartbeat terakhir</dt><dd><asp:Literal ID="litLastHeartbeat" runat="server" /></dd></div>
-                <asp:Panel ID="pnlAgentMessage" runat="server" CssClass="monitor-detail-wide"><dt>Pesan terakhir agent</dt><dd><asp:Literal ID="litAgentMessage" runat="server" /></dd></asp:Panel>
-            </dl>
-        </section>
-        <section class="monitor-panel">
-            <div class="monitor-panel-heading"><span><i class="fa fa-clock-o"></i> Backup Otomatis</span><asp:Literal ID="litAutomaticStatus" runat="server" /></div>
-            <dl class="monitor-detail-list">
-                <div><dt>Frekuensi</dt><dd><asp:Literal ID="litAutomaticFrequency" runat="server" /></dd></div>
-                <div><dt>Cakupan</dt><dd><asp:Literal ID="litAutomaticScope" runat="server" /></dd></div>
-                <div class="monitor-detail-wide"><dt>Jadwal berikutnya</dt><dd><asp:Literal ID="litNextSchedule" runat="server" /></dd></div>
-            </dl>
-        </section>
-    </div>
+        <!-- KPI 2: INTEGRITAS SINKRONISASI (MODAL) -->
+        <div class="kpi-card kpi-card-integrity kpi-card-clickable <%= If(MismatchPeriodsCount > 0, "kpi-card-alert", "") %>" 
+             data-toggle="modal" data-target="#modalIntegrityDrilldown" role="button" tabindex="0"
+             title="Klik untuk melihat status integritas per periode">
+            <div class="kpi-header">
+                <span class="kpi-label"><i class="fa fa-shield"></i> Integritas Data</span>
+            </div>
+            <div class="kpi-main">
+                <div class="kpi-value <%= If(MismatchPeriodsCount > 0, "text-danger", "text-success") %>">
+                    <%= SyncRatePercent %>%
+                </div>
+                <div class="kpi-meta text-muted">
+                    <%= VerifiedPeriodsCount %> dari <%= TotalPeriodsCount %> Periode Terverifikasi Sesuai
+                </div>
+            </div>
+        </div>
 
-    <div class="monitor-activity-grid">
-        <div class="monitor-activity-card"><i class="fa fa-database"></i><span>Backup terakhir</span><strong><asp:Literal ID="litLastBackup" runat="server" /></strong></div>
-        <div class="monitor-activity-card"><i class="fa fa-undo"></i><span>Pemulihan terakhir</span><strong><asp:Literal ID="litLastRestore" runat="server" /></strong></div>
-        <div class="monitor-activity-card"><i class="fa fa-file-o"></i><span>Ekspor terakhir</span><strong><asp:Literal ID="litLastExport" runat="server" /></strong></div>
-    </div>
+        <!-- KPI 3: KAPASITAS BASIS DATA (RINGKAS & MODAL) -->
+        <div class="kpi-card kpi-card-capacity kpi-card-clickable" 
+             data-toggle="modal" data-target="#modalCapacityDrilldown" role="button" tabindex="0"
+             title="Total: <%= (LiveBioVal + LiveRegVal + LiveKrsVal + LiveAbsVal + ArcBioVal + ArcRegVal + ArcKrsVal + ArcAbsVal).ToString("N0") %> baris fisik. Klik untuk melihat rincian kapasitas data fisik per tabel.">
+            <div class="kpi-header">
+                <span class="kpi-label"><i class="fa fa-database"></i> Kapasitas Data Fisik</span>
+            </div>
+            <div class="kpi-main">
+                <div class="kpi-value kpi-value-dark" style="color: #0f172a !important;">
+                    <%= FormatCompactNumber(LiveBioVal + LiveRegVal + LiveKrsVal + LiveAbsVal + ArcBioVal + ArcRegVal + ArcKrsVal + ArcAbsVal) %> <span class="kpi-unit" style="color: #475569;">baris</span>
+                </div>
+                <div class="kpi-meta text-muted">
+                    Akumulasi 4 tabel (Live &amp; Cadangan)
+                </div>
+            </div>
+        </div>
 
-    <div class="panel panel-default monitor-active-panel" id="panelActiveProcesses" role="region" aria-label="Daftar proses antrean aktif" aria-live="polite">
-        <div class="panel-heading backup-u-043">
-            <span><i class="fa fa-refresh <%= If(ActiveJobCount > 0, "fa-spin text-primary", "") %>"></i> <strong>Proses Sedang Berjalan</strong></span>
+        <!-- KPI 4: ANTREAN & JADWAL OTOMATIS -->
+        <div class="kpi-card kpi-card-schedule">
+            <div class="kpi-header">
+                <span class="kpi-label"><i class="fa fa-clock-o"></i> Antrean &amp; Penjadwalan</span>
+                <asp:Literal ID="litAutomaticStatus" runat="server" />
+            </div>
+            <div class="kpi-main">
+                <div class="kpi-value <%= If(ActiveJobCount > 0, "text-primary", "text-muted") %>">
+                    <%= ActiveJobCount %> <span class="kpi-unit">proses aktif</span>
+                </div>
+                <div class="kpi-meta text-muted">
+                    Frekuensi: <strong><asp:Literal ID="litAutomaticFrequency" runat="server" /></strong> &bull; Berikutnya: <asp:Literal ID="litNextSchedule" runat="server" />
+                </div>
+            </div>
+            <!-- Keep hidden literals to avoid Code-Behind reference errors -->
+            <asp:Literal ID="litAutomaticScope" runat="server" Visible="false" />
             <asp:Literal ID="litActiveProcessCount" runat="server" Visible="false" />
         </div>
-        <div class="table-responsive">
-            <asp:GridView ID="gvActiveDashboard" runat="server" AutoGenerateColumns="false" CssClass="table table-hover table-striped" GridLines="None" EmptyDataText="Tidak ada proses antrean yang sedang berjalan saat ini.">
-                <Columns>
-                    <asp:TemplateField HeaderText="Waktu & Operasi" HeaderStyle-Width="180px" HeaderStyle-CssClass="text-center" HeaderStyle-HorizontalAlign="Center" ItemStyle-CssClass="text-center" ItemStyle-HorizontalAlign="Center">
-                        <ItemTemplate>
-                            <div class="text-center">
-                                <span class='label <%# Eval("OperationBadgeClass") %>' style="font-size: 11px; padding: 4px 8px; display: inline-block; margin-bottom: 4px;">
-                                    <i class='fa <%# GetOperationIcon(Eval("OperationType")) %>'></i> <%# Eval("OperationLabel") %>
+    </div>
+
+    <!-- LAYER 2: VISUAL CHARTS (ANALYSIS) -->
+    <div class="charts-grid">
+        <!-- CHART 1: BARIS DATA FISIK LIVE VS BACKUP -->
+        <div class="chart-card chart-card-clickable" onclick="$('#modalCapacityDrilldown').modal('show');" title="Klik untuk melihat rincian kapasitas fisik per tabel">
+            <div class="chart-card-header">
+                <div>
+                    <h3 class="chart-card-title"><i class="fa fa-bar-chart" style="color: #2563eb;"></i> Perbandingan Baris Data Fisik</h3>
+                    <p class="chart-card-subtitle">Perbandingan rekaman modul antara Database Aktif (Server) dan Cadangan (Laptop)</p>
+                </div>
+                <div class="chart-legend-custom">
+                    <span class="legend-chip legend-live"><i class="fa fa-circle"></i> Database Aktif</span>
+                    <span class="legend-chip legend-backup"><i class="fa fa-circle"></i> Database Backup</span>
+                </div>
+            </div>
+            <div class="chart-canvas-wrapper">
+                <canvas id="chartPhysicalRows" height="175"></canvas>
+            </div>
+        </div>
+
+        <!-- CHART 2: PERSENTASE DATA AKTIF TERBACKUP -->
+        <div class="chart-card chart-card-clickable" onclick="$('#modalCapacityDrilldown').modal('show');" title="Klik untuk melihat rincian perbandingan kapasitas per modul">
+            <div class="chart-card-header">
+                <div>
+                    <h3 class="chart-card-title"><i class="fa fa-pie-chart" style="color: #2563eb;"></i> Persentase Data Aktif Terbackup</h3>
+                    <p class="chart-card-subtitle">Rasio data aktif yang telah berhasil disalin ke database cadangan</p>
+                </div>
+                <div class="chart-legend-custom">
+                    <span class="legend-chip" style="color: #2563eb;"><i class="fa fa-circle"></i> Terbackup (<%= BackupCoveragePercent %>%)</span>
+                    <span class="legend-chip" style="color: #94a3b8;"><i class="fa fa-circle"></i> Belum (<%= (100.0 - Math.Min(100.0, BackupCoveragePercent)).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) %>%)</span>
+                </div>
+            </div>
+            <div class="chart-canvas-wrapper chart-canvas-donut">
+                <canvas id="chartBackupCoverageDonut" height="175"></canvas>
+            </div>
+        </div>
+    </div>
+
+    <!-- ========================================================================================= -->
+    <!-- MODAL 1: STATUS INTEGRITAS DATA & REKONSILIASI PERIODE                                    -->
+    <!-- Menampilkan rincian keselarasan data per Tahun Akademik tanpa berpindah halaman           -->
+    <!-- ========================================================================================= -->
+    <div class="modal fade" id="modalIntegrityDrilldown" tabindex="-1" role="dialog" aria-labelledby="modalIntegrityTitle">
+        <div class="modal-dialog modal-lg" role="document" style="width: 92%; max-width: 1000px;">
+            <div class="modal-content drilldown-modal-content">
+                <div class="modal-header drilldown-modal-header">
+                    <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+                        <span aria-hidden="true">&times;</span>
+                    </button>
+                    <h4 class="modal-title" id="modalIntegrityTitle">
+                        <i class="fa fa-shield text-primary" style="margin-right: 6px;"></i>
+                        Status Integritas &amp; Rekonsiliasi per Periode
+                    </h4>
+                    <p class="drilldown-modal-subtitle">
+                        Rincian status keselarasan jumlah mahasiswa dan integritas isi baris data (SHA-256 + Bucket/Merkle Digest) antara Database Aktif dan Cadangan.
+                    </p>
+                </div>
+                <div class="modal-body" style="padding: 16px 20px; max-height: 74vh; overflow-y: auto;">
+                    <!-- Mini KPI Summary Strip -->
+                    <div class="drilldown-strip">
+                        <div class="drilldown-strip-item">
+                            <span class="drilldown-strip-label">Total Periode</span>
+                            <span class="drilldown-strip-val" style="color: #0f172a;"><%= TotalPeriodsCount %></span>
+                        </div>
+                        <div class="drilldown-strip-item">
+                            <span class="drilldown-strip-label">Selaras / Sesuai</span>
+                            <span class="drilldown-strip-val text-success">
+                                <i class="fa fa-check-circle"></i> <%= VerifiedPeriodsCount %>
+                            </span>
+                        </div>
+                        <div class="drilldown-strip-item">
+                            <span class="drilldown-strip-label">Selisih (Perlu Sync)</span>
+                            <span class="drilldown-strip-val <%= If(MismatchPeriodsCount > 0, "text-danger", "text-muted") %>">
+                                <i class="fa <%= If(MismatchPeriodsCount > 0, "fa-exclamation-triangle", "fa-check") %>"></i> <%= MismatchPeriodsCount %>
+                            </span>
+                        </div>
+                        <div class="drilldown-strip-item">
+                            <span class="drilldown-strip-label">Tingkat Integritas</span>
+                            <span class="drilldown-strip-val" style="color: #2563eb;"><%= SyncRatePercent %>%</span>
+                        </div>
+                    </div>
+
+                    <!-- Scrollable Periods Table -->
+                    <div class="drilldown-table-wrapper">
+                        <table class="table table-hover table-striped drilldown-table">
+                            <thead>
+                                <tr>
+                                    <th style="width: 120px;">Tahun Akademik</th>
+                                    <th class="text-right" style="width: 115px; color: #2563eb;"><i class="fa fa-server"></i> Aktif</th>
+                                    <th class="text-right" style="width: 115px; color: #0d9488;"><i class="fa fa-laptop"></i> Cadangan</th>
+                                    <th class="text-right" style="width: 85px;">Selisih</th>
+                                    <th class="text-center" style="width: 120px;">Status Jumlah</th>
+                                    <th class="text-center" style="width: 160px;">Verifikasi Isi (SHA-256)</th>
+                                    <th style="width: 135px;">Waktu Verifikasi</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <% If InventoryTable IsNot Nothing AndAlso InventoryTable.Rows.Count > 0 Then %>
+                                    <% For Each r As System.Data.DataRow In InventoryTable.Rows %>
+                                        <% 
+                                            Dim bStudents As Integer = If(IsDBNull(r("BackupStudents")), 0, Convert.ToInt32(r("BackupStudents")))
+                                            Dim lStudents As Integer = If(IsDBNull(r("LiveStudentCount")), 0, Convert.ToInt32(r("LiveStudentCount")))
+                                            Dim diff As Integer = Math.Abs(bStudents - lStudents)
+                                            Dim vStatus As String = If(IsDBNull(r("VerificationStatus")), "UNVERIFIED", r("VerificationStatus").ToString().Trim().ToUpperInvariant())
+                                            Dim cStatus As String = If(InventoryTable.Columns.Contains("ContentStatus") AndAlso Not IsDBNull(r("ContentStatus")), r("ContentStatus").ToString().Trim().ToUpperInvariant(), "UNVERIFIED")
+                                            Dim rowClass As String = If(vStatus = "MISMATCH" OrElse cStatus = "CONTENT_MISMATCH", "danger", "")
+                                        %>
+                                        <tr class="<%= rowClass %>">
+                                            <td><strong>TA <%= Server.HtmlEncode(r("ThAkdk").ToString().Trim()) %></strong></td>
+                                            <td class="text-right font-mono" style="color: #2563eb; font-weight: 500;"><%= lStudents.ToString("N0") %> mhs</td>
+                                            <td class="text-right font-mono" style="color: #0d9488; font-weight: 500;"><%= bStudents.ToString("N0") %> mhs</td>
+                                            <td class="text-right font-mono">
+                                                <% If diff = 0 Then %>
+                                                    <span class="text-success font-weight-bold" style="color: #10b981;">0</span>
+                                                <% Else %>
+                                                    <span class="text-danger font-weight-bold" style="color: #ef4444;">&plusmn;<%= diff.ToString("N0") %></span>
+                                                <% End If %>
+                                            </td>
+                                            <td class="text-center">
+                                                <%= VerificationBadge(r("VerificationStatus"), r("VerifiedAt")) %>
+                                            </td>
+                                            <td class="text-center">
+                                                <%= ContentVerificationBadge(r("ContentStatus"), r("ContentMismatchCount"), r("ContentVerifiedAt")) %>
+                                            </td>
+                                            <td class="text-muted text-sm">
+                                                <%= If(InventoryTable.Columns.Contains("ContentVerifiedAt") AndAlso Not IsDBNull(r("ContentVerifiedAt")), CDate(r("ContentVerifiedAt")).ToString("dd/MM/yyyy HH:mm"), If(Not IsDBNull(r("VerifiedAt")), CDate(r("VerifiedAt")).ToString("dd/MM/yyyy HH:mm"), If(Not IsDBNull(r("UpdatedAt")), CDate(r("UpdatedAt")).ToString("dd/MM/yyyy HH:mm"), "-"))) %>
+                                            </td>
+                                        </tr>
+                                    <% Next %>
+                                <% Else %>
+                                    <tr>
+                                        <td colspan="7" class="text-center text-muted" style="padding: 24px;">
+                                            Belum ada data inventaris periode yang tercatat.
+                                        </td>
+                                    </tr>
+                                <% End If %>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <% If LatestContentDiffs IsNot Nothing AndAlso LatestContentDiffs.Rows.Count > 0 Then %>
+                    <div style="margin-top: 18px; border-top: 1px solid #e2e8f0; padding-top: 14px;">
+                        <h5 style="font-weight: 700; color: #991b1b; margin: 0 0 8px 0;">
+                            <i class="fa fa-exclamation-circle"></i> Rincian Perbedaan Isi Baris Terbaru (Maks. 50 Baris)
+                        </h5>
+                        <div class="table-responsive" style="max-height: 260px; overflow-y: auto;">
+                            <table class="table table-bordered table-condensed table-hover" style="font-size: 12px; margin-bottom: 0;">
+                                <thead>
+                                    <tr style="background: #fef2f2;">
+                                        <th>TA</th>
+                                        <th>Tabel</th>
+                                        <th>NIM</th>
+                                        <th>Kunci Baris</th>
+                                        <th>Jenis</th>
+                                        <th>Perbandingan Nilai Kolom</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <% For Each dr As System.Data.DataRow In LatestContentDiffs.Rows %>
+                                    <tr>
+                                        <td><strong><%= Server.HtmlEncode(Convert.ToString(dr("ThAkdk"))) %></strong></td>
+                                        <td><code><%= Server.HtmlEncode(Convert.ToString(dr("TableName"))) %></code></td>
+                                        <td class="font-mono"><%= Server.HtmlEncode(Convert.ToString(dr("Nim1"))) %></td>
+                                        <td class="font-mono" style="word-break: break-all;"><%= Server.HtmlEncode(Convert.ToString(dr("RowKey"))) %></td>
+                                        <td><%= DiffTypeBadge(dr("DiffType")) %></td>
+                                        <td><%= FormatPreviewDiffHtml(dr("LivePreviewJson"), dr("BackupPreviewJson"), dr("DiffType")) %></td>
+                                    </tr>
+                                    <% Next %>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                    <% End If %>
+                </div>
+                <div class="modal-footer drilldown-modal-footer">
+                    <div class="pull-left text-muted text-sm" style="padding-top: 6px;">
+                        <i class="fa fa-info-circle"></i> Rekonsiliasi data mahasiswa per Tahun Akademik.
+                    </div>
+                    <% If IsStaffDashboard Then %>
+                    <a href="<%= GetTabUrl("riwayat", "reconciliation") %>" class="btn btn-sm btn-primary">
+                        <i class="fa fa-balance-scale"></i> Buka Halaman Rekonsiliasi Penuh <i class="fa fa-external-link"></i>
+                    </a>
+                    <% End If %>
+                    <button type="button" class="btn btn-sm btn-default" data-dismiss="modal">Tutup</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ========================================================================================= -->
+    <!-- MODAL 2: RINCIAN KAPASITAS DATA FISIK PER TABEL                                           -->
+    <!-- Menampilkan rincian baris data 4 tabel akademik (tbio01, treg, tkrs06, t_absensi14)      -->
+    <!-- dan perbandingan alokasi storage Database Aktif vs Cadangan.                              -->
+    <!-- ========================================================================================= -->
+    <div class="modal fade" id="modalCapacityDrilldown" tabindex="-1" role="dialog" aria-labelledby="modalCapacityTitle">
+        <div class="modal-dialog modal-lg" role="document" style="max-width: 820px;">
+            <div class="modal-content drilldown-modal-content">
+                <div class="modal-header drilldown-modal-header">
+                    <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+                        <span aria-hidden="true">&times;</span>
+                    </button>
+                    <h4 class="modal-title" id="modalCapacityTitle">
+                        <i class="fa fa-database" style="color: #2563eb; margin-right: 6px;"></i>
+                        Rincian Kapasitas Data Fisik per Tabel
+                    </h4>
+                    <p class="drilldown-modal-subtitle">
+                        Rincian jumlah rekaman modul akademik dan kapasitas penyimpanan antara Database Aktif dan Database Cadangan.
+                    </p>
+                </div>
+                <div class="modal-body" style="padding: 16px 20px;">
+                    <!-- Mini KPI Summary Strip -->
+                    <div class="drilldown-strip">
+                        <div class="drilldown-strip-item">
+                            <span class="drilldown-strip-label">Total Baris Fisik</span>
+                            <span class="drilldown-strip-val" style="color: #0f172a;">
+                                <%= FormatCompactNumber(LiveBioVal + LiveRegVal + LiveKrsVal + LiveAbsVal + ArcBioVal + ArcRegVal + ArcKrsVal + ArcAbsVal) %>
+                                <span style="font-size: 11px; font-weight: normal; color: #64748b;">
+                                    (<%= (LiveBioVal + LiveRegVal + LiveKrsVal + LiveAbsVal + ArcBioVal + ArcRegVal + ArcKrsVal + ArcAbsVal).ToString("N0") %>)
                                 </span>
-                                <div class="text-muted small">
-                                    <i class="fa fa-clock-o"></i> <%# Eval("CreatedAt", "{0:dd MMM yyyy HH:mm}") %>
-                                </div>
-                            </div>
-                        </ItemTemplate>
-                    </asp:TemplateField>
-                    
-                    <asp:TemplateField HeaderText="Status" HeaderStyle-Width="140px" HeaderStyle-CssClass="text-center" HeaderStyle-HorizontalAlign="Center" ItemStyle-CssClass="text-center" ItemStyle-HorizontalAlign="Center">
-                        <ItemTemplate>
-                            <div class="text-center">
-                                <span class='label <%# Eval("StatusBadgeClass") %>' style="font-size: 11px; padding: 4px 8px; display: inline-block;">
-                                    <i class='fa <%# GetStatusIcon(Eval("Status")) %>'></i> <%# Eval("StatusLabel") %>
+                            </span>
+                        </div>
+                        <div class="drilldown-strip-item">
+                            <span class="drilldown-strip-label">Database Aktif (Server)</span>
+                            <span class="drilldown-strip-val" style="color: #2563eb;">
+                                <%= (LiveBioVal + LiveRegVal + LiveKrsVal + LiveAbsVal).ToString("N0") %>
+                                <span style="font-size: 11px; font-weight: normal; color: #64748b;">
+                                    <%= If(SizeLiveMb >= 1000.0, String.Format("({0:N2} GB)", SizeLiveMb / 1024.0), String.Format("({0:N1} MB)", SizeLiveMb)) %>
                                 </span>
-                            </div>
-                        </ItemTemplate>
-                    </asp:TemplateField>
+                            </span>
+                        </div>
+                        <div class="drilldown-strip-item">
+                            <span class="drilldown-strip-label">Database Cadangan</span>
+                            <span class="drilldown-strip-val" style="color: #0d9488;">
+                                <%= (ArcBioVal + ArcRegVal + ArcKrsVal + ArcAbsVal).ToString("N0") %>
+                                <span style="font-size: 11px; font-weight: normal; color: #64748b;">
+                                    <%= If(SizeBackupMb > 0, If(SizeBackupMb >= 1000.0, String.Format("({0:N2} GB)", SizeBackupMb / 1024.0), String.Format("({0:N1} MB)", SizeBackupMb)), "") %>
+                                </span>
+                            </span>
+                        </div>
+                    </div>
 
-                    <asp:TemplateField HeaderText="Progress Mahasiswa" HeaderStyle-Width="300px">
-                        <ItemTemplate>
-                            <div style="min-width: 220px; padding: 2px 0;">
-                                <div class="progress" style="position: relative; margin-bottom: 5px; height: 20px; border-radius: 4px; background-color: #e9ecef; box-shadow: inset 0 1px 2px rgba(0,0,0,0.1); overflow: hidden;">
-                                    <div class='progress-bar progress-bar-striped active <%# GetProgressBarClass(Eval("Status")) %>' 
-                                         role="progressbar" 
-                                         aria-valuenow='<%# Eval("ProgressPercent") %>' 
-                                         aria-valuemin="0" 
-                                         aria-valuemax="100" 
-                                         aria-label='<%# "Progress " & Eval("OperationLabel") & ": " & Eval("ProgressPercent") & "%" %>' 
-                                         style='width: <%# Math.Max(0, Convert.ToInt32(Eval("ProgressPercent"))) %>%; height: 100%; transition: width .4s ease;'>
-                                    </div>
-                                    <div style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: bold; color: #ffffff; text-shadow: 0 1px 2px rgba(0,0,0,0.7), 0 0 1px rgba(0,0,0,0.9); pointer-events: none; z-index: 2;">
-                                        <%# Eval("ProgressPercent") %>%
-                                    </div>
-                                </div>
-                                <div style="display: flex; justify-content: space-between;" class="small text-muted">
-                                    <span><i class='fa <%# If(Eval("OperationType").ToString().ToUpperInvariant() = "EXPORT", "fa-file-archive-o", "fa-users") %>'></i> <%# Eval("ProgressLabel") %></span>
-                                    <span class="text-primary" style="font-weight: 600;"><%# Eval("ProgressPercent") %>%</span>
-                                </div>
-                            </div>
-                        </ItemTemplate>
-                    </asp:TemplateField>
-
-                    <asp:TemplateField HeaderText="Keterangan / Aktivitas">
-                        <ItemTemplate>
-                            <div style="font-size: 12px; color: #334155; line-height: 1.4;">
-                                <i class="fa fa-terminal text-muted"></i> 
-                                <%# Server.HtmlEncode(If(String.IsNullOrWhiteSpace(Eval("ProgressMessage").ToString()), "Menunggu pemrosesan oleh agent...", Eval("ProgressMessage").ToString())) %>
-                            </div>
-                        </ItemTemplate>
-                    </asp:TemplateField>
-                </Columns>
-            </asp:GridView>
+                    <!-- Table Breakdown per Table -->
+                    <div class="drilldown-table-wrapper">
+                        <table class="table table-hover table-striped drilldown-table">
+                            <thead>
+                                <tr>
+                                    <th>Modul Akademik</th>
+                                    <th class="text-right" style="width: 160px; color: #2563eb;"><i class="fa fa-server"></i> Database Aktif</th>
+                                    <th class="text-right" style="width: 160px; color: #0d9488;"><i class="fa fa-laptop"></i> Database Cadangan</th>
+                                    <th class="text-right" style="width: 160px; color: #0f172a;"><i class="fa fa-database"></i> Total Baris</th>
+                                    <th class="text-center" style="width: 110px;">Rasio Backup</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td>
+                                        <strong>Biodata Mahasiswa</strong>
+                                    </td>
+                                    <td class="text-right font-mono" style="color: #2563eb; font-weight: 600;"><%= LiveBioVal.ToString("N0") %></td>
+                                    <td class="text-right font-mono" style="color: #0d9488; font-weight: 600;"><%= ArcBioVal.ToString("N0") %></td>
+                                    <td class="text-right font-mono font-weight-bold" style="color: #1e293b;"><%= (LiveBioVal + ArcBioVal).ToString("N0") %></td>
+                                    <td class="text-center">
+                                        <% Dim ratioBio As Double = If(LiveBioVal + ArcBioVal > 0, Math.Round((CDbl(ArcBioVal) / CDbl(LiveBioVal + ArcBioVal)) * 100, 1), 0.0) %>
+                                        <span class="label <%= If(ratioBio >= 50.0, "label-success", "label-default") %>"><%= ratioBio %>%</span>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td>
+                                        <strong>Registrasi Semester</strong>
+                                    </td>
+                                    <td class="text-right font-mono" style="color: #2563eb; font-weight: 600;"><%= LiveRegVal.ToString("N0") %></td>
+                                    <td class="text-right font-mono" style="color: #0d9488; font-weight: 600;"><%= ArcRegVal.ToString("N0") %></td>
+                                    <td class="text-right font-mono font-weight-bold" style="color: #1e293b;"><%= (LiveRegVal + ArcRegVal).ToString("N0") %></td>
+                                    <td class="text-center">
+                                        <% Dim ratioReg As Double = If(LiveRegVal + ArcRegVal > 0, Math.Round((CDbl(ArcRegVal) / CDbl(LiveRegVal + ArcRegVal)) * 100, 1), 0.0) %>
+                                        <span class="label <%= If(ratioReg >= 50.0, "label-success", "label-default") %>"><%= ratioReg %>%</span>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td>
+                                        <strong>Kartu Rencana Studi (KRS)</strong>
+                                    </td>
+                                    <td class="text-right font-mono" style="color: #2563eb; font-weight: 600;"><%= LiveKrsVal.ToString("N0") %></td>
+                                    <td class="text-right font-mono" style="color: #0d9488; font-weight: 600;"><%= ArcKrsVal.ToString("N0") %></td>
+                                    <td class="text-right font-mono font-weight-bold" style="color: #1e293b;"><%= (LiveKrsVal + ArcKrsVal).ToString("N0") %></td>
+                                    <td class="text-center">
+                                        <% Dim ratioKrs As Double = If(LiveKrsVal + ArcKrsVal > 0, Math.Round((CDbl(ArcKrsVal) / CDbl(LiveKrsVal + ArcKrsVal)) * 100, 1), 0.0) %>
+                                        <span class="label <%= If(ratioKrs >= 50.0, "label-success", "label-default") %>"><%= ratioKrs %>%</span>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td>
+                                        <strong>Presensi / Absensi Kuliah</strong>
+                                    </td>
+                                    <td class="text-right font-mono" style="color: #2563eb; font-weight: 600;"><%= LiveAbsVal.ToString("N0") %></td>
+                                    <td class="text-right font-mono" style="color: #0d9488; font-weight: 600;"><%= ArcAbsVal.ToString("N0") %></td>
+                                    <td class="text-right font-mono font-weight-bold" style="color: #1e293b;"><%= (LiveAbsVal + ArcAbsVal).ToString("N0") %></td>
+                                    <td class="text-center">
+                                        <% Dim ratioAbs As Double = If(LiveAbsVal + ArcAbsVal > 0, Math.Round((CDbl(ArcAbsVal) / CDbl(LiveAbsVal + ArcAbsVal)) * 100, 1), 0.0) %>
+                                        <span class="label <%= If(ratioAbs >= 50.0, "label-success", "label-default") %>"><%= ratioAbs %>%</span>
+                                    </td>
+                                </tr>
+                            </tbody>
+                            <tfoot style="background: #f8fafc; font-weight: bold;">
+                                <tr>
+                                    <td>Total Seluruh Modul</td>
+                                    <td class="text-right font-mono" style="color: #2563eb; font-weight: 700; font-size: 13px;"><%= (LiveBioVal + LiveRegVal + LiveKrsVal + LiveAbsVal).ToString("N0") %></td>
+                                    <td class="text-right font-mono" style="color: #0d9488; font-weight: 700; font-size: 13px;"><%= (ArcBioVal + ArcRegVal + ArcKrsVal + ArcAbsVal).ToString("N0") %></td>
+                                    <td class="text-right font-mono font-weight-bold" style="color: #0f172a; font-weight: 700; font-size: 13px;"><%= (LiveBioVal + LiveRegVal + LiveKrsVal + LiveAbsVal + ArcBioVal + ArcRegVal + ArcKrsVal + ArcAbsVal).ToString("N0") %></td>
+                                    <td class="text-center">
+                                        <span class="label label-info">100%</span>
+                                    </td>
+                                </tr>
+                            </tfoot>
+                        </table>
+                    </div>
+                </div>
+                <div class="modal-footer drilldown-modal-footer">
+                    <button type="button" class="btn btn-sm btn-default" data-dismiss="modal">Tutup</button>
+                </div>
+            </div>
         </div>
     </div>
 
-
-    <!-- UNIFIED DATABASE CAPACITY & ROW INVENTORY PANEL -->
-    <div class="panel panel-default backup-capacity-panel">
-        <div class="panel-heading backup-u-004">
-            <i class="fa fa-database text-primary backup-u-067"></i><strong>Kapasitas &amp; Perbandingan Baris Data Fisik</strong>
-        </div>
-
-        <!-- COMPACT CAPACITY STATS STRIP (Pure Flex Container, No pseudo-element grid clash) -->
-        <div class="db-capacity-strip" style="display: flex; gap: 16px; padding: 14px 18px; background: #f8fafc; border-bottom: 1px solid #e2e8f0;">
-            <div class="db-capacity-box db-capacity-live" style="flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 14px; padding: 14px 18px; background: #ffffff; border: 1px solid #dbe3ee; border-left: 4px solid #A01626 !important; border-radius: 9px; box-shadow: 0 1px 3px rgba(0,0,0,0.02);">
-                <div class="db-capacity-icon" style="width: 44px; height: 44px; border-radius: 9px; background: #feecef; color: #A01626; display: flex; align-items: center; justify-content: center; font-size: 20px; flex-shrink: 0;">
-                    <i class="fa fa-database" style="margin: 0; line-height: 1;"></i>
-                </div>
-                <div class="db-capacity-details" style="display: flex; flex-direction: column; min-width: 0;">
-                    <span class="db-capacity-label" style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 2px;">Database Aktif</span>
-                    <strong class="db-capacity-value" style="font-size: 22px; font-weight: 800; color: #0f172a; line-height: 1.2;"><asp:Literal ID="litSizeLive" runat="server" /></strong>
-                </div>
-            </div>
-
-            <div class="db-capacity-box db-capacity-backup" style="flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 14px; padding: 14px 18px; background: #ffffff; border: 1px solid #dbe3ee; border-left: 4px solid #2563eb !important; border-radius: 9px; box-shadow: 0 1px 3px rgba(0,0,0,0.02);">
-                <div class="db-capacity-icon" style="width: 44px; height: 44px; border-radius: 9px; background: #eff6ff; color: #2563eb; display: flex; align-items: center; justify-content: center; font-size: 20px; flex-shrink: 0;">
-                    <i class="fa fa-archive" style="margin: 0; line-height: 1;"></i>
-                </div>
-                <div class="db-capacity-details" style="display: flex; flex-direction: column; min-width: 0;">
-                    <span class="db-capacity-label" style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 2px;">Database Backup</span>
-                    <strong class="db-capacity-value" style="font-size: 22px; font-weight: 800; color: #0f172a; line-height: 1.2;"><asp:Literal ID="litSizeBackup" runat="server" /></strong>
-                </div>
-            </div>
-        </div>
-
-        <!-- TABLE COMPARISON WITH INTEGRATED TOTALS IN TFOOT -->
-        <div class="table-responsive">
-            <table class="table table-hover table-striped backup-u-059" style="margin-bottom: 0;">
-                <thead>
-                    <tr class="backup-u-002">
-                        <th>Nama Tabel Modul</th>
-                        <th class="text-center backup-u-019">Database Aktif</th>
-                        <th class="text-center backup-u-022">Database Backup</th>
-                        <th class="text-center backup-u-048">Total Fisik</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    <tr>
-                        <td class="backup-u-040"><i class="fa fa-user text-primary me-2"></i> Biodata</td>
-                        <td class="text-center font-bold backup-u-020"><asp:Literal ID="litLiveBio" runat="server" /></td>
-                        <td class="text-center backup-u-022"><asp:Literal ID="litArcBio" runat="server" /></td>
-                        <td class="text-center backup-u-048"><asp:Literal ID="litTotalBio" runat="server" /></td>
-                    </tr>
-                    <tr>
-                        <td class="backup-u-040"><i class="fa fa-file-text-o text-warning me-2"></i> Registrasi</td>
-                        <td class="text-center font-bold backup-u-020"><asp:Literal ID="litLiveReg" runat="server" /></td>
-                        <td class="text-center backup-u-022"><asp:Literal ID="litArcReg" runat="server" /></td>
-                        <td class="text-center backup-u-048"><asp:Literal ID="litTotalReg" runat="server" /></td>
-                    </tr>
-                    <tr>
-                        <td class="backup-u-040"><i class="fa fa-list-alt text-info me-2"></i> KRS</td>
-                        <td class="text-center font-bold backup-u-020"><asp:Literal ID="litLiveKrs" runat="server" /></td>
-                        <td class="text-center backup-u-022"><asp:Literal ID="litArcKrs" runat="server" /></td>
-                        <td class="text-center backup-u-048"><asp:Literal ID="litTotalKrs" runat="server" /></td>
-                    </tr>
-                    <tr>
-                        <td class="backup-u-040"><i class="fa fa-calendar-check-o text-success me-2"></i> Absensi</td>
-                        <td class="text-center font-bold backup-u-020"><asp:Literal ID="litLiveAbs" runat="server" /></td>
-                        <td class="text-center backup-u-022"><asp:Literal ID="litArcAbs" runat="server" /></td>
-                        <td class="text-center backup-u-048"><asp:Literal ID="litTotalAbs" runat="server" /></td>
-                    </tr>
-                </tbody>
-                <tfoot>
-                    <tr class="db-capacity-total-row" style="background: #f1f5f9 !important; border-top: 2px solid #cbd5e1 !important;">
-                        <td class="backup-u-040" style="padding: 12px 14px; vertical-align: middle;">
-                            <strong><i class="fa fa-calculator text-muted" style="margin-right: 6px;"></i> Total Seluruh Baris</strong>
-                        </td>
-                        <td class="text-center font-bold backup-u-020 db-capacity-total-cell" style="padding: 12px 14px; font-size: 14px; font-weight: 800; vertical-align: middle;">
-                            <asp:Literal ID="litLiveCount" runat="server" />
-                        </td>
-                        <td class="text-center font-bold backup-u-022 db-capacity-total-cell" style="padding: 12px 14px; font-size: 14px; font-weight: 800; vertical-align: middle;">
-                            <asp:Literal ID="litBackupCount" runat="server" />
-                        </td>
-                        <td class="text-center font-bold backup-u-048 db-capacity-total-cell" style="padding: 12px 14px; font-size: 14px; font-weight: 800; color: #0f172a; vertical-align: middle;">
-                            <asp:Literal ID="litTotalCount" runat="server" />
-                        </td>
-                    </tr>
-                </tfoot>
-            </table>
-        </div>
-    </div>
-
-    <!-- PUSAT REKONSILIASI & SINKRONISASI DATA PER PERIODE -->
-    <div class="panel panel-default">
-        <div class="panel-heading backup-u-043" style="display: flex; justify-content: space-between; align-items: center; padding: 12px 18px;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-                <i class="fa fa-balance-scale text-primary backup-u-067" style="font-size: 16px;"></i>
-                <span class="font-bold" style="font-size: 14px; color: #1e293b;">Pusat Rekonsiliasi &amp; Sinkronisasi Data per Periode</span>
-            </div>
-            <div>
-                <asp:LinkButton ID="btnCheckVerification" runat="server" CssClass="btn-header-action" style="min-height: 32px; height: 32px; padding: 5px 14px; font-size: 12px; font-weight: 600; color: #334155; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); display: inline-flex; align-items: center; gap: 7px; text-decoration: none;" OnClick="btnCheckVerification_Click" ToolTip="Cek ulang kesesuaian data backup terhadap data aktif saat ini">
-                    <i class="fa fa-refresh" style="font-size: 12px;"></i> <span>Cek Verifikasi Sekarang</span>
-                </asp:LinkButton>
-            </div>
-        </div>
-        <div class="table-responsive">
-            <asp:GridView ID="gvPeriodInventory" runat="server" AutoGenerateColumns="false" CssClass="table table-striped table-hover" GridLines="None" EmptyDataText="Data inventaris per periode belum tersedia."
-                AllowPaging="true" PageSize="10"
-                OnPageIndexChanging="gvPeriodInventory_PageIndexChanging"
-                OnRowCommand="gvPeriodInventory_RowCommand"
-                PagerSettings-Mode="NumericFirstLast"
-                PagerSettings-FirstPageText="Awal"
-                PagerSettings-LastPageText="Akhir"
-                PagerStyle-CssClass="customPager"
-                PagerStyle-HorizontalAlign="Center">
-                <Columns>
-                    <asp:BoundField DataField="ThAkdk" HeaderText="Tahun Akademik" ItemStyle-Font-Bold="true" />
-                    <asp:BoundField DataField="BackupStudents" HeaderText="Mahasiswa pada Backup" DataFormatString="{0:N0}" ItemStyle-HorizontalAlign="Right" HeaderStyle-CssClass="text-right" />
-                    <asp:BoundField DataField="LiveStudentCount" HeaderText="Mahasiswa Data Aktif" DataFormatString="{0:N0}" ItemStyle-HorizontalAlign="Right" HeaderStyle-CssClass="text-right" />
-                    <asp:TemplateField HeaderText="Status Verifikasi" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
-                        <ItemTemplate>
-                            <%# VerificationBadge(Eval("VerificationStatus"), Eval("VerifiedAt")) %>
-                        </ItemTemplate>
-                    </asp:TemplateField>
-                    <asp:BoundField DataField="UpdatedAt" HeaderText="Sinkronisasi Terakhir" DataFormatString="{0:dd MMM yyyy HH:mm:ss}" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center" />
-                    <asp:TemplateField HeaderText="Tindakan" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
-                        <ItemTemplate>
-                            <asp:LinkButton ID="btnSyncPeriod" runat="server"
-                                CommandName="SyncPeriod"
-                                CommandArgument='<%# Eval("ThAkdk") %>'
-                                CssClass="btn btn-xs btn-warning"
-                                Visible='<%# CanSyncBackup(Eval("VerificationStatus"), Eval("LiveStudentCount"), Eval("BackupStudents")) %>'
-                                data-ta='<%# Eval("ThAkdk") %>'
-                                OnClientClick="return confirmSyncPeriod(this);"
-                                ToolTip="Jalankan job backup untuk menyalin data aktif baru ke database backup">
-                                <i class="fa fa-refresh"></i> Sinkronkan Backup
-                            </asp:LinkButton>
-                            <asp:LinkButton ID="btnRestorePeriod" runat="server"
-                                CommandName="RestorePeriod"
-                                CommandArgument='<%# Eval("ThAkdk") %>'
-                                CssClass="btn btn-xs btn-success"
-                                Visible='<%# CanRestorePeriod(Eval("VerificationStatus"), Eval("LiveStudentCount"), Eval("BackupStudents")) %>'
-                                data-ta='<%# Eval("ThAkdk") %>'
-                                data-students='<%# Eval("BackupStudents") %>'
-                                OnClientClick="return confirmRestorePeriod(this);"
-                                ToolTip="Pulihkan data mahasiswa dari Database Backup ke Database Aktif">
-                                <%# RestoreButtonText(Eval("LiveStudentCount")) %>
-                            </asp:LinkButton>
-                            <asp:Label ID="lblVerified" runat="server"
-                                CssClass="text-success small"
-                                Visible='<%# Eval("VerificationStatus").ToString() = "VERIFIED" %>'>
-                                <i class="fa fa-check"></i> Sesuai
-                            </asp:Label>
-                            <asp:Literal ID="litManagerStatus" runat="server"
-                                Text='<%# ManagerActionLabel(Eval("VerificationStatus"), Eval("LiveStudentCount"), Eval("BackupStudents")) %>' />
-                        </ItemTemplate>
-                    </asp:TemplateField>
-                </Columns>
-            </asp:GridView>
-        </div>
-    </div>
-
+    <!-- HIDDEN SERVER CONTROLS (Preserved for Code-Behind compatibility) -->
+    <asp:PlaceHolder ID="phHiddenStats" runat="server" Visible="false">
+        <asp:Literal ID="litLiveBio" runat="server" />
+        <asp:Literal ID="litLiveReg" runat="server" />
+        <asp:Literal ID="litLiveKrs" runat="server" />
+        <asp:Literal ID="litLiveAbs" runat="server" />
+        <asp:Literal ID="litArcBio" runat="server" />
+        <asp:Literal ID="litArcReg" runat="server" />
+        <asp:Literal ID="litArcKrs" runat="server" />
+        <asp:Literal ID="litArcAbs" runat="server" />
+        <asp:Literal ID="litTotalBio" runat="server" />
+        <asp:Literal ID="litTotalReg" runat="server" />
+        <asp:Literal ID="litTotalKrs" runat="server" />
+        <asp:Literal ID="litTotalAbs" runat="server" />
+        <asp:Literal ID="litLiveCount" runat="server" />
+        <asp:Literal ID="litBackupCount" runat="server" />
+        <asp:Literal ID="litTotalCount" runat="server" />
+        <asp:Literal ID="litSizeLive" runat="server" />
+        <asp:Literal ID="litSizeBackup" runat="server" />
+        <asp:Literal ID="litSizeTotal" runat="server" />
+        <asp:Panel ID="pnlAgentMessage" runat="server" Visible="false">
+            <asp:Literal ID="litAgentMessage" runat="server" />
+        </asp:Panel>
+    </asp:PlaceHolder>
 </div>
 
 <script type="text/javascript">
-function confirmSyncPeriod(button) {
-    var thAkdk = (button && button.getAttribute("data-ta")) || "";
-    return backupConfirm(button, "Jalankan job sinkronisasi backup untuk Tahun Akademik " + thAkdk + "? Sistem akan membuat antrean backup data mahasiswa dari database aktif.", {
-        title: "Konfirmasi Sinkronisasi TA " + thAkdk,
-        confirmText: "Ya, Sinkronkan",
-        confirmColor: "#f39c12",
-        icon: "warning"
-    });
-}
-function confirmRestorePeriod(button) {
-    var thAkdk = (button && button.getAttribute("data-ta")) || "";
-    var students = (button && button.getAttribute("data-students")) || "";
-    var studentInfo = students ? " (" + students + " mahasiswa pada backup)" : "";
-    return backupConfirm(button, "Pulihkan data Tahun Akademik " + thAkdk + studentInfo + " dari Database Backup ke Database Aktif? Data yang sudah ada di database aktif tidak akan ditimpa.", {
-        title: "Konfirmasi Pemulihan TA " + thAkdk,
-        confirmText: "Ya, Pulihkan ke Aktif",
-        confirmColor: "#00a65a",
-        icon: "question"
-    });
-}
+// Inisialisasi Grafik Chart.js
+var dashboardChartsInitialized = false;
+function initDashboardCharts() {
+    if (typeof Chart === 'undefined') {
+        console.warn('Chart.js belum siap atau sedang dimuat...');
+        return;
+    }
+    if (dashboardChartsInitialized) return;
+    dashboardChartsInitialized = true;
 
-(function () {
-    var activePanelId = "panelActiveProcesses";
-    var fastPollInterval = 2500; // Interval polling saat ada proses berjalan (2.5 detik)
-    var idlePollInterval = 5000; // Interval polling saat idle agar otomatis mendeteksi job baru (5 detik)
-    var isPolling = false;
-    var hadActiveJobs = document.querySelectorAll("#" + activePanelId + " .progress-bar").length > 0;
+    // 1. Grouped Bar Chart: Perbandingan Baris Fisik Live vs Backup
+    var ctxBar = document.getElementById('chartPhysicalRows');
+    if (ctxBar) {
+        new Chart(ctxBar.getContext('2d'), {
+            type: 'bar',
+            data: {
+                labels: ['Biodata', 'Registrasi', 'KRS', 'Absensi'],
+                datasets: [
+                    {
+                        label: 'Database Aktif',
+                        backgroundColor: '#2563eb',
+                        borderColor: '#1d4ed8',
+                        borderWidth: 1,
+                        data: [<%= LiveBioVal %>, <%= LiveRegVal %>, <%= LiveKrsVal %>, <%= LiveAbsVal %>]
+                    },
+                    {
+                        label: 'Database Backup',
+                        backgroundColor: '#0d9488',
+                        borderColor: '#0f766e',
+                        borderWidth: 1,
+                        data: [<%= ArcBioVal %>, <%= ArcRegVal %>, <%= ArcKrsVal %>, <%= ArcAbsVal %>]
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                legend: {
+                    display: false
+                },
+                tooltips: {
+                    callbacks: {
+                        label: function(tooltipItem, data) {
+                            var datasetLabel = data.datasets[tooltipItem.datasetIndex].label || '';
+                            return datasetLabel + ': ' + Number(tooltipItem.yLabel).toLocaleString('id-ID') + ' baris';
+                        }
+                    }
+                },
+                scales: {
+                    xAxes: [{
+                        gridLines: { display: false }
+                    }],
+                    yAxes: [{
+                        ticks: {
+                            beginAtZero: true,
+                            callback: function(value) {
+                                if (value >= 1000000) return (value / 1000000).toFixed(1) + 'M';
+                                if (value >= 1000) return (value / 1000).toFixed(0) + 'K';
+                                return value;
+                            }
+                        },
+                        gridLines: { color: '#f1f5f9' }
+                    }]
+                }
+            }
+        });
+    }
 
-    // Auto-scroll jika baru dialihkan dari proses backup / pemulihan
-    var urlParams = new URLSearchParams(window.location.search);
-    var ref = urlParams.get("ref");
-    if (ref === "backup" || ref === "restore" || ref === "sync" || urlParams.get("focus") === "active") {
-        var targetEl = document.getElementById(activePanelId);
-        if (targetEl) {
-            setTimeout(function () {
-                targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
-                targetEl.style.transition = "box-shadow 0.4s ease";
-                targetEl.style.boxShadow = "0 0 0 4px rgba(220, 38, 38, 0.45)";
-                setTimeout(function () {
-                    targetEl.style.boxShadow = "";
-                }, 2200);
-            }, 300);
+    // 2. Donut Chart: Persentase Data Aktif yang Sudah Terbackup
+    var ctxDonut = document.getElementById('chartBackupCoverageDonut');
+    if (ctxDonut) {
+        var backupRows = <%= TotalBackupRows %>;
+        var liveRows = <%= TotalLiveRows %>;
+        var unbackedRows = Math.max(0, liveRows - backupRows);
+        if (backupRows === 0 && unbackedRows === 0) {
+            unbackedRows = 1;
         }
-    }
 
-    // Kembalikan posisi scroll jika ada scroll yang disimpan sebelumnya
-    var savedScroll = sessionStorage.getItem("dashboard_scroll_pos");
-    if (savedScroll !== null) {
-        sessionStorage.removeItem("dashboard_scroll_pos");
-        window.scrollTo({ top: parseInt(savedScroll, 10), behavior: "smooth" });
-    }
-
-    // Polling asinkronus (memperbarui panel progress bar tanpa me-reload seluruh halaman)
-    function pollActiveDashboard() {
-        if (isPolling) return;
-        isPolling = true;
-
-        var pollUrl = "index.aspx?tab=dashboard&ajax_poll=1&t=" + Date.now();
-        fetch(pollUrl, { credentials: "same-origin", cache: "no-store" })
-            .then(function (res) {
-                if (!res.ok) throw new Error("HTTP " + res.status);
-                return res.text();
-            })
-            .then(function (html) {
-                isPolling = false;
-                var parser = new DOMParser();
-                var doc = parser.parseFromString(html, "text/html");
-
-                var newPanel = doc.getElementById(activePanelId);
-                var curPanel = document.getElementById(activePanelId);
-
-                if (newPanel && curPanel) {
-                    if (curPanel.innerHTML !== newPanel.innerHTML) {
-                        curPanel.innerHTML = newPanel.innerHTML;
+        new Chart(ctxDonut.getContext('2d'), {
+            type: 'doughnut',
+            data: {
+                labels: ['Sudah Terbackup', 'Belum Terbackup'],
+                datasets: [{
+                    data: [backupRows, unbackedRows],
+                    backgroundColor: ['#2563eb', '#cbd5e1'],
+                    borderColor: ['#ffffff', '#ffffff'],
+                    borderWidth: 2,
+                    hoverBackgroundColor: ['#1d4ed8', '#94a3b8']
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                cutoutPercentage: 65,
+                legend: {
+                    position: 'bottom',
+                    labels: {
+                        boxWidth: 12,
+                        fontSize: 11,
+                        padding: 10
+                    }
+                },
+                tooltips: {
+                    callbacks: {
+                        label: function(tooltipItem, data) {
+                            var dataset = data.datasets[tooltipItem.datasetIndex];
+                            var currentValue = dataset.data[tooltipItem.index];
+                            var currentLabel = data.labels[tooltipItem.index];
+                            var total = dataset.data.reduce(function(a, b) { return a + b; }, 0);
+                            var pct = total > 0 ? ((currentValue / total) * 100).toFixed(1) : '0';
+                            return currentLabel + ': ' + Number(currentValue).toLocaleString('id-ID') + ' baris (' + pct + '%)';
+                        }
                     }
                 }
-
-                // Periksa apakah ada proses antrean yang sedang aktif pada response baru
-                var hasActiveBars = doc.querySelectorAll("#" + activePanelId + " .progress-bar").length > 0;
-                if (hasActiveBars) {
-                    hadActiveJobs = true;
-                    // Ada proses berjalan -> polling cepat
-                    setTimeout(pollActiveDashboard, fastPollInterval);
-                } else {
-                    if (hadActiveJobs) {
-                        // Semua proses selesai: reload 1x agar ringkasan database & kapasitas ter-update
-                        sessionStorage.setItem("dashboard_scroll_pos", window.scrollY || window.pageYOffset);
-                        setTimeout(function () {
-                            window.location.replace("index.aspx?tab=dashboard&completed=1");
-                        }, 1200);
-                    } else {
-                        // Sedang tidak ada proses: tetap lakukan polling berkala setiap 5 detik
-                        // sehingga saat backup otomatis mulai di background, progress bar langsung muncul TANPA REFRESH!
-                        setTimeout(pollActiveDashboard, idlePollInterval);
-                    }
-                }
-            })
-            .catch(function () {
-                isPolling = false;
-                setTimeout(pollActiveDashboard, idlePollInterval);
-            });
+            }
+        });
     }
+}
 
-    // Mulai polling secara otomatis sejak halaman dibuka
-    setTimeout(pollActiveDashboard, hadActiveJobs ? fastPollInterval : idlePollInterval);
-})();
+if (document.readyState === 'complete' || document.readyState === 'interactive') {
+    setTimeout(initDashboardCharts, 120);
+} else {
+    document.addEventListener('DOMContentLoaded', initDashboardCharts);
+}
+
+// Aksesibilitas keyboard untuk KPI card clickable (Enter / Space membuka modal)
+$(document).on('keydown', '.kpi-card-clickable', function(e) {
+    if (e.which === 13 || e.which === 32) {
+        e.preventDefault();
+        $(this).trigger('click');
+    }
+});
 </script>

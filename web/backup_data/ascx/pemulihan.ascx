@@ -33,7 +33,7 @@ End Property
 Protected Sub Page_Load(sender As Object,e As EventArgs)
  RequireBackupStaff()
  LoadBackupConnectionStatus()
- Dim requested=If(Request.QueryString("section"),"").Trim().ToLowerInvariant()
+ Dim requested=ResolveSectionName(If(Request.QueryString("section"),"").Trim().ToLowerInvariant())
  If requested="nim" Then CurrentRestoreSection="nim"
  If Not IsPostBack Then
   If CurrentRestoreSection="ta" Then
@@ -119,7 +119,7 @@ Private Function ReadLookup(id As Guid,ByRef status As String,ByRef resultJson A
 End Function
 
 Private Sub RegisterLookupRefresh()
- ScriptManager.RegisterStartupScript(Me,Me.GetType(),"RefreshBackupLookup","scheduleBackupLookupRefresh('index.aspx?tab=pemulihan&section=" & CurrentRestoreSection & "&lookup=1');",True)
+ ScriptManager.RegisterStartupScript(Me,Me.GetType(),"RefreshBackupLookup","scheduleBackupLookupRefresh('" & GetTabUrl("pemulihan", CurrentRestoreSection, "lookup=1") & "');",True)
 End Sub
 
 Private Sub LoadBackedUpStudents()
@@ -223,7 +223,7 @@ Protected Sub gvBackedUpStudents_RowCommand(sender As Object,e As GridViewComman
   ShowAlert("error","Pemulihan gagal",BackupErrorMessage(ex))
  Finally:tutupsr():End Try
  If success Then
-  Response.Redirect("index.aspx?tab=dashboard&ref=restore", False)
+  Response.Redirect(GetTabUrl("riwayat", "active", "ref=restore"), False)
   Context.ApplicationInstance.CompleteRequest()
   Return
  End If
@@ -297,7 +297,7 @@ Protected Sub btnRestorePeriods_Click(sender As Object,e As EventArgs)
   tutupsr()
  End Try
  If success Then
-  Response.Redirect("index.aspx?tab=dashboard&ref=restore", False)
+  Response.Redirect(GetTabUrl("riwayat", "active", "ref=restore"), False)
   Context.ApplicationInstance.CompleteRequest()
   Return
  End If
@@ -322,7 +322,7 @@ End Sub
 Private Sub ShowAlert(kind As String,title As String,message As String)
  message=BackupFriendlyText(message)
  Dim css=If(kind="error","danger",kind)
- Dim historyLink=If(kind="success"," <a class='alert-link backup-history-link' href='index.aspx?tab=riwayat'>Lihat Riwayat Proses <i class='fa fa-arrow-right'></i></a>","")
+ Dim historyLink=If(kind="success"," <a class='alert-link backup-history-link' href='" & GetTabUrl("riwayat") & "'>Lihat Riwayat Proses <i class='fa fa-arrow-right'></i></a>","")
  litAlertRestore.Text="<div class='alert alert-" & css & "'><strong>" & Server.HtmlEncode(title) & "</strong><br />" & Server.HtmlEncode(message) & historyLink & "</div>"
 End Sub
 </script>
@@ -431,14 +431,15 @@ $(document).ready(applyRestoreScope);
     <div class="backup-page-header">
         <span class="backup-page-eyebrow">Operasional</span>
         <h1>Pemulihan Data</h1>
+        <p>Pulihkan data mahasiswa dari Database Backup ke Database Aktif berdasarkan Tahun Akademik atau NIM tertentu tanpa menimpa data aktif yang sudah ada.</p>
     </div>
  <asp:Literal ID="litBackupConnectionStatus" runat="server" />
  <asp:Literal ID="litAlertRestore" runat="server" />
  <span class="backup-u-029" id="backupLookupPending" data-pending="<%= If(LookupPending,"1","0") %>"></span>
 
  <ul class="nav nav-tabs backup-u-064">
-  <li class="<%= If(CurrentRestoreSection="ta","active","") %>"><a href="index.aspx?tab=pemulihan&amp;section=ta"><i class="fa fa-calendar backup-u-068"></i>Pemulihan Tahun Akademik</a></li>
-  <li class="<%= If(CurrentRestoreSection="nim","active","") %>"><a href="index.aspx?tab=pemulihan&amp;section=nim"><i class="fa fa-user backup-u-068"></i>Pemulihan per NIM</a></li>
+  <li class="<%= If(CurrentRestoreSection="ta","active","") %>"><a href="<%= GetTabUrl("pemulihan", "ta") %>"><i class="fa fa-calendar backup-u-068"></i>Pemulihan Tahun Akademik</a></li>
+  <li class="<%= If(CurrentRestoreSection="nim","active","") %>"><a href="<%= GetTabUrl("pemulihan", "nim") %>"><i class="fa fa-user backup-u-068"></i>Pemulihan per NIM</a></li>
  </ul>
 
  <div class="tab-content">
@@ -447,34 +448,33 @@ $(document).ready(applyRestoreScope);
     <div class="panel-heading"><i class="fa fa-user"></i> Pemulihan per NIM</div>
     <div class="panel-body">
      <!-- ALUR PEMULIHAN DATA -->
-     <div class="panel panel-default" style="border-left: 4px solid #0369a1; background: #f8fafc; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
+     <div class="panel panel-default" style="border-left: 4px solid #A01626; background: #f8fafc; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
          <div class="panel-body" style="padding: 14px 18px;">
              <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;">
                  <div style="flex: 1; min-width: 180px;">
                      <div style="font-size: 11px; font-weight: 600; text-transform: uppercase; color: #64748b; letter-spacing: 0.5px;">
                          <i class="fa fa-laptop text-info"></i> Asal Data
                      </div>
-                     <div style="font-size: 16px; font-weight: bold; color: #0369a1; margin-top: 3px;">
+                     <div style="font-size: 16px; font-weight: bold; color: #1e293b; margin-top: 3px;">
                          Laptop Backup
                      </div>
                  </div>
                  <div style="text-align: center; padding: 0 24px;">
-                     <div style="color: #0369a1; font-size: 24px; line-height: 1;">
+                     <div style="color: #A01626; font-size: 24px; line-height: 1;">
                          <i class="fa fa-arrow-right"></i>
                      </div>
                  </div>
                  <div style="flex: 1; min-width: 180px;">
                      <div style="font-size: 11px; font-weight: 600; text-transform: uppercase; color: #64748b; letter-spacing: 0.5px;">
-                         <i class="fa fa-database text-primary"></i> Tujuan Pemulihan
+                         <i class="fa fa-database" style="color: #A01626;"></i> Tujuan Pemulihan
                      </div>
-                     <div style="font-size: 16px; font-weight: bold; color: #1e293b; margin-top: 3px;">
+                     <div style="font-size: 16px; font-weight: bold; color: #A01626; margin-top: 3px;">
                          Server Lintar
                      </div>
                  </div>
              </div>
          </div>
      </div>
-     <p class="backup-mode-help"><i class="fa fa-info-circle"></i>Gunakan menu ini untuk memulihkan data satu mahasiswa tertentu. Baris yang sudah ada pada database aktif tidak akan ditimpa.</p>
      <div class="row backup-u-062">
       <div class="col-md-3 col-sm-4"><label for="<%= ddlStudentRestoreYear.ClientID %>">Filter tahun</label><asp:DropDownList ID="ddlStudentRestoreYear" runat="server" CssClass="form-control" AutoPostBack="true" OnSelectedIndexChanged="ddlStudentRestoreYear_SelectedIndexChanged" aria-label="Filter berdasarkan tahun akademik" /></div>
       <div class="col-md-5 col-sm-5"><label for="<%= txtSearchBackupNim.ClientID %>">Cari mahasiswa</label><asp:TextBox ID="txtSearchBackupNim" runat="server" CssClass="form-control" MaxLength="100" placeholder="Masukkan NIM atau nama mahasiswa" aria-label="Cari mahasiswa berdasarkan NIM atau nama" /></div>
@@ -491,7 +491,7 @@ $(document).ready(applyRestoreScope);
       <p class="help-block">Biodata otomatis disertakan jika tabel lain dipilih. Baris aktif yang sudah ada tetap dilewati.</p>
      </div>
      <div class="table-responsive backup-u-065" id="pnlBackedUpStudentsContainer" ClientIDMode="Static">
-      <asp:GridView ID="gvBackedUpStudents" runat="server" AutoGenerateColumns="false" CssClass="table table-bordered table-hover restore-period-table" EmptyDataText="Data NIM backup tidak ditemukan." AllowPaging="true" PageSize="10" PagerSettings-Mode="NumericFirstLast" PagerSettings-FirstPageText="Awal" PagerSettings-LastPageText="Akhir" PagerStyle-CssClass="customPager" PagerStyle-HorizontalAlign="Center" OnPageIndexChanging="gvBackedUpStudents_PageIndexChanging" OnRowCommand="gvBackedUpStudents_RowCommand">
+      <asp:GridView ID="gvBackedUpStudents" runat="server" AutoGenerateColumns="false" CssClass="table table-bordered table-hover restore-period-table" EmptyDataText="Data NIM backup tidak ditemukan." AllowPaging="true" PageSize="10" PagerSettings-Mode="NumericFirstLast" PagerSettings-FirstPageText="«" PagerSettings-LastPageText="»" PagerSettings-PageButtonCount="5" PagerStyle-CssClass="customPager" PagerStyle-HorizontalAlign="Left" OnPageIndexChanging="gvBackedUpStudents_PageIndexChanging" OnRowCommand="gvBackedUpStudents_RowCommand">
        <Columns>
         <asp:BoundField DataField="Nim1" HeaderText="NIM" />
         <asp:BoundField DataField="Nama" HeaderText="Nama Mahasiswa" />
@@ -510,34 +510,33 @@ $(document).ready(applyRestoreScope);
     <div class="panel-heading"><i class="fa fa-calendar"></i> Pemulihan Tahun Akademik</div>
     <div class="panel-body">
      <!-- ALUR PEMULIHAN DATA -->
-     <div class="panel panel-default" style="border-left: 4px solid #0369a1; background: #f8fafc; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
+     <div class="panel panel-default" style="border-left: 4px solid #A01626; background: #f8fafc; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
          <div class="panel-body" style="padding: 14px 18px;">
              <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;">
                  <div style="flex: 1; min-width: 180px;">
                      <div style="font-size: 11px; font-weight: 600; text-transform: uppercase; color: #64748b; letter-spacing: 0.5px;">
                          <i class="fa fa-laptop text-info"></i> Asal Data
                      </div>
-                     <div style="font-size: 16px; font-weight: bold; color: #0369a1; margin-top: 3px;">
+                     <div style="font-size: 16px; font-weight: bold; color: #1e293b; margin-top: 3px;">
                          Laptop Backup
                      </div>
                  </div>
                  <div style="text-align: center; padding: 0 24px;">
-                     <div style="color: #0369a1; font-size: 24px; line-height: 1;">
+                     <div style="color: #A01626; font-size: 24px; line-height: 1;">
                          <i class="fa fa-arrow-right"></i>
                      </div>
                  </div>
                  <div style="flex: 1; min-width: 180px;">
                      <div style="font-size: 11px; font-weight: 600; text-transform: uppercase; color: #64748b; letter-spacing: 0.5px;">
-                         <i class="fa fa-database text-primary"></i> Tujuan Pemulihan
+                         <i class="fa fa-database" style="color: #A01626;"></i> Tujuan Pemulihan
                      </div>
-                     <div style="font-size: 16px; font-weight: bold; color: #1e293b; margin-top: 3px;">
+                     <div style="font-size: 16px; font-weight: bold; color: #A01626; margin-top: 3px;">
                          Server Lintar
                      </div>
                  </div>
              </div>
          </div>
      </div>
-     <p class="backup-mode-help"><i class="fa fa-info-circle"></i>Gunakan menu ini untuk memulihkan banyak mahasiswa berdasarkan satu atau beberapa Tahun Akademik. Data aktif yang sudah ada akan dilewati dan tidak ditimpa.</p>
      <div class="row backup-u-061">
       <div class="col-md-4"><label for="<%= ddlRestoreScope.ClientID %>">Cakupan pemulihan</label><asp:DropDownList ID="ddlRestoreScope" runat="server" CssClass="form-control" onchange="resetRestoreScope()"><asp:ListItem Value="SINGLE">1 Tahun Akademik</asp:ListItem><asp:ListItem Value="RANGE">Rentang Tahun Akademik</asp:ListItem></asp:DropDownList></div>
       <div class="col-md-4 backup-u-029" id="restoreStartTaGroup"><label for="<%= ddlRestoreStartTa.ClientID %>">TA awal:</label><asp:DropDownList ID="ddlRestoreStartTa" runat="server" CssClass="form-control" onchange="applyRestoreScope()" /></div>

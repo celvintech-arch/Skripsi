@@ -23,7 +23,7 @@
     <!-- SweetAlert2 -->
     <link rel="stylesheet" href="/admin_lte310/plugins/sweetalert2/sweetalert2.min.css">
     <!-- Style Khusus Backup Data -->
-    <link rel="stylesheet" href="style.css?v=20261029f">
+    <link rel="stylesheet" href="style.css?v=20261130c">
     <!-- LINTAR Loading Screen -->
     <link rel="stylesheet" href="/css/lintar-loader.css">
 
@@ -35,6 +35,8 @@
     <script src="/admin_lte/assets/js/AdminLTE/app.min.js"></script>
     <!-- SweetAlert2 JS -->
     <script src="/admin_lte310/plugins/sweetalert2/sweetalert2.all.min.js"></script>
+    <!-- Chart.js 2.9.4 (Dashboard Analytics) -->
+    <script src="/admin_lte310/plugins/chart.js/Chart.bundle.min.js"></script>
     <script>
         window.backupNotice = function (message, icon) {
             if (!window.Swal || typeof window.Swal.fire !== "function") {
@@ -106,19 +108,19 @@
                             <li class="dropdown">
                                 <a href="#" class="dropdown-toggle" data-toggle="dropdown" role="button" aria-haspopup="true" aria-expanded="false">Operasional <span class="caret"></span></a>
                                 <ul class="dropdown-menu">
-                                    <li><a href="index.aspx?tab=backup">Backup Data</a></li>
-                                    <li><a href="index.aspx?tab=pemulihan">Pemulihan Data</a></li>
-                                    <li><a href="index.aspx?tab=ekspor">Ekspor Database</a></li>
-                                    <li><a href="index.aspx?tab=operator">Pengelola Pengguna</a></li>
+                                    <li><a href="index.aspx?tab=c673b9e703314af4">Backup Data</a></li>
+                                    <li><a href="index.aspx?tab=f8f20e8b205d73ce">Pemulihan Data</a></li>
+                                    <li><a href="index.aspx?tab=7dc686f48955594a">Ekspor Database</a></li>
+                                    <li><a href="index.aspx?tab=2eb7f6f4104b0e43">Pengelola Pengguna</a></li>
                                 </ul>
                             </li>
                             <% End If %>
                             <li class="dropdown">
                                 <a href="#" class="dropdown-toggle" data-toggle="dropdown" role="button" aria-haspopup="true" aria-expanded="false">Pemantauan <span class="caret"></span></a>
                                 <ul class="dropdown-menu">
-                                    <li><a href="index.aspx?tab=summary">Laporan</a></li>
+                                    <li><a href="index.aspx?tab=cf8e6d83af216791">Laporan</a></li>
                                     <% If String.Equals(Convert.ToString(Session("backup_nav_role")), "STAFF_BACKUP", StringComparison.Ordinal) Then %>
-                                    <li><a href="index.aspx?tab=riwayat">Riwayat Proses</a></li>
+                                    <li><a href="index.aspx?tab=0772d571253c7e42">Riwayat Proses</a></li>
                                     <% End If %>
                                 </ul>
                             </li>
@@ -143,5 +145,47 @@
         </div>
     </form>
     <script src="/js/lintar-loader.js"></script>
+    <script>
+        (function() {
+            try {
+                var url = new URL(window.location.href);
+                var tab = url.searchParams.get("tab");
+                var tabMap = {
+                    "dashboard": "cb5ba34f3607ca5c",
+                    "backup": "c673b9e703314af4",
+                    "pemulihan": "f8f20e8b205d73ce",
+                    "riwayat": "0772d571253c7e42",
+                    "operator": "2eb7f6f4104b0e43",
+                    "ekspor": "7dc686f48955594a",
+                    "summary": "cf8e6d83af216791"
+                };
+                var secMap = {
+                    "otomatis": "c6cecdd7e984201b",
+                    "tahun": "0421b6d310badcc0",
+                    "active": "af0637e461a14601",
+                    "history": "eda1c97168bdd54e",
+                    "reconciliation": "6b43135689a0677b",
+                    "ta": "71d7c3da0626bb7f",
+                    "nim": "8195aa77091f5e1d"
+                };
+                var changed = false;
+                if (!tab) {
+                    url.searchParams.set("tab", "cb5ba34f3607ca5c");
+                    changed = true;
+                } else if (tabMap[tab.toLowerCase()]) {
+                    url.searchParams.set("tab", tabMap[tab.toLowerCase()]);
+                    changed = true;
+                }
+                var sec = url.searchParams.get("section");
+                if (sec && secMap[sec.toLowerCase()]) {
+                    url.searchParams.set("section", secMap[sec.toLowerCase()]);
+                    changed = true;
+                }
+                if (changed && window.history && window.history.replaceState) {
+                    window.history.replaceState(null, document.title, url.toString());
+                }
+            } catch(e) {}
+        })();
+    </script>
 </body>
 </html>

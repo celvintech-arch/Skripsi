@@ -16,6 +16,21 @@ Private NotInheritable Class BackupSummaryPdfWriter
         Public Y As Double
     End Class
 
+    Private NotInheritable Class CellTone
+        Public ReadOnly FillRgb() As Double
+        Public ReadOnly BorderRgb() As Double
+        Public ReadOnly TextRgb() As Double
+
+        Public Sub New(ByVal fillRgb() As Double, ByVal borderRgb() As Double, ByVal textRgb() As Double)
+            Me.FillRgb = fillRgb
+            Me.BorderRgb = borderRgb
+            Me.TextRgb = textRgb
+        End Sub
+    End Class
+
+    Private Shared ReadOnly SuccessTone As New CellTone(New Double() {0.91, 0.97, 0.92}, New Double() {0.58, 0.83, 0.64}, New Double() {0.09, 0.48, 0.22})
+    Private Shared ReadOnly FailureTone As New CellTone(New Double() {0.99, 0.92, 0.92}, New Double() {0.9, 0.6, 0.6}, New Double() {0.73, 0.13, 0.13})
+
     Private Sub New()
     End Sub
 
@@ -77,6 +92,15 @@ Private NotInheritable Class BackupSummaryPdfWriter
         Return page
     End Function
 
+    Private Shared ReadOnly JobWidths() As Double = {85, 55, 105, 160, 70, 60, 65, 120}
+    Private Shared ReadOnly InventoryWidths() As Double = {120, 150, 150, 130, 170}
+
+    Private Shared Function ResolveStatusTone(ByVal label As String) As CellTone
+        If String.Equals(label, "Berhasil", StringComparison.OrdinalIgnoreCase) Then Return SuccessTone
+        If String.Equals(label, "Gagal", StringComparison.OrdinalIgnoreCase) Then Return FailureTone
+        Return Nothing
+    End Function
+
     Private Shared Sub DrawSummaryCards(ByVal page As PdfPage, ByVal items As IList(Of KeyValuePair(Of String, String)))
         Dim cardWidth As Double = 184
         Dim cardHeight As Double = 44
@@ -86,40 +110,47 @@ Private NotInheritable Class BackupSummaryPdfWriter
             Dim row As Integer = i \ 4
             Dim x As Double = Margin + column * (cardWidth + gap)
             Dim y As Double = page.Y - row * (cardHeight + 8)
-            FillRectangle(page, x, y - cardHeight, cardWidth, cardHeight, 0.96)
-            StrokeRectangle(page, x, y - cardHeight, cardWidth, cardHeight, 0.75)
-            WriteText(page, x + 8, y - 14, 7, items(i).Key.ToUpperInvariant(), True, 30)
-            WriteText(page, x + 8, y - 33, 13, items(i).Value, True, 24)
+            Dim tone As CellTone = ResolveStatusTone(items(i).Key)
+            If tone IsNot Nothing Then
+                FillRectangleRgb(page, x, y - cardHeight, cardWidth, cardHeight, tone.FillRgb)
+                StrokeRectangleRgb(page, x, y - cardHeight, cardWidth, cardHeight, tone.BorderRgb)
+            Else
+                FillRectangle(page, x, y - cardHeight, cardWidth, cardHeight, 0.96)
+                StrokeRectangle(page, x, y - cardHeight, cardWidth, cardHeight, 0.75)
+            End If
+            Dim textRgb() As Double = If(tone IsNot Nothing, tone.TextRgb, Nothing)
+            WriteText(page, x + 8, y - 14, 7, items(i).Key.ToUpperInvariant(), True, 30, textRgb)
+            WriteText(page, x + 8, y - 33, 13, items(i).Value, True, 24, textRgb)
         Next
         Dim rows As Integer = CInt(Math.Ceiling(items.Count / 4.0))
         page.Y -= rows * (cardHeight + 8)
     End Sub
 
     Private Shared Sub DrawJobHeader(ByVal page As PdfPage)
-        Dim labels() As String = {"Dibuat", "Operasi", "Cakupan", "Tabel", "Status", "Diproses", "Durasi", "Pengguna"}
-        Dim widths() As Double = {85, 55, 105, 160, 70, 60, 65, 120}
-        DrawTableRow(page, labels, widths, True)
+        Dim labels() As String = {"Tanggal Dibuat", "Operasi", "Cakupan", "Tabel", "Status", "Diproses", "Durasi", "Pengguna"}
+        DrawTableRow(page, labels, JobWidths, True)
     End Sub
 
     Private Shared Sub DrawJobRow(ByVal page As PdfPage, ByVal row As DataRow)
+        Dim statusLabel As String = Value(row, "StatusLabel")
         Dim values() As String = {
             FormatDate(row("CreatedAt")),
             Value(row, "OperationLabel"),
             Value(row, "ScopeLabel"),
             Value(row, "TableLabel"),
-            Value(row, "StatusLabel"),
+            statusLabel,
             FormatNumber(row("ProcessedStudents")),
             Value(row, "DurationLabel"),
             Value(row, "RequestedBy")
         }
-        Dim widths() As Double = {85, 55, 105, 160, 70, 60, 65, 120}
-        DrawTableRow(page, values, widths, False)
+        Dim tones(values.Length - 1) As CellTone
+        tones(4) = ResolveStatusTone(statusLabel)
+        DrawTableRow(page, values, JobWidths, False, tones)
     End Sub
 
     Private Shared Sub DrawInventoryHeader(ByVal page As PdfPage)
         Dim labels() As String = {"Tahun Akademik", "Mahasiswa Backup", "Mahasiswa Data Aktif", "Status Verifikasi", "Sinkronisasi Terakhir"}
-        Dim widths() As Double = {120, 150, 150, 130, 170}
-        DrawTableRow(page, labels, widths, True)
+        DrawTableRow(page, labels, InventoryWidths, True)
     End Sub
 
     Private Shared Sub DrawInventoryRow(ByVal page As PdfPage, ByVal row As DataRow)
@@ -140,18 +171,23 @@ Private NotInheritable Class BackupSummaryPdfWriter
             status,
             FormatDate(row("UpdatedAt"))
         }
-        Dim widths() As Double = {120, 150, 150, 130, 170}
-        DrawTableRow(page, values, widths, False)
+        DrawTableRow(page, values, InventoryWidths, False)
     End Sub
 
-    Private Shared Sub DrawTableRow(ByVal page As PdfPage, ByVal values() As String, ByVal widths() As Double, ByVal isHeader As Boolean)
+    Private Shared Sub DrawTableRow(ByVal page As PdfPage, ByVal values() As String, ByVal widths() As Double, ByVal isHeader As Boolean, Optional ByVal cellTones() As CellTone = Nothing)
         Const rowHeight As Double = 19
         Dim x As Double = Margin
         If isHeader Then FillRectangle(page, Margin, page.Y - rowHeight, Sum(widths), rowHeight, 0.9)
         For i As Integer = 0 To values.Length - 1
+            Dim tone As CellTone = If(cellTones IsNot Nothing AndAlso i < cellTones.Length, cellTones(i), Nothing)
+            If Not isHeader AndAlso tone IsNot Nothing Then
+                FillRectangleRgb(page, x, page.Y - rowHeight, widths(i), rowHeight, tone.FillRgb)
+            End If
             StrokeRectangle(page, x, page.Y - rowHeight, widths(i), rowHeight, 0.8)
             Dim maxChars As Integer = Math.Max(4, CInt(Math.Floor((widths(i) - 8) / If(isHeader, 4.7, 4.3))))
-            WriteText(page, x + 4, page.Y - 13, If(isHeader, 8, 7.5), values(i), isHeader, maxChars)
+            Dim bold As Boolean = isHeader OrElse (tone IsNot Nothing)
+            Dim textRgb() As Double = If(tone IsNot Nothing, tone.TextRgb, Nothing)
+            WriteText(page, x + 4, page.Y - 13, If(isHeader, 8, 7.5), values(i), bold, maxChars, textRgb)
             x += widths(i)
         Next
         page.Y -= rowHeight
@@ -180,10 +216,17 @@ Private NotInheritable Class BackupSummaryPdfWriter
         Return Convert.ToInt64(value).ToString("N0", CultureInfo.GetCultureInfo("id-ID"))
     End Function
 
-    Private Shared Sub WriteText(ByVal page As PdfPage, ByVal x As Double, ByVal y As Double, ByVal size As Double, ByVal value As String, ByVal bold As Boolean, ByVal maxChars As Integer)
+    Private Shared Sub WriteText(ByVal page As PdfPage, ByVal x As Double, ByVal y As Double, ByVal size As Double, ByVal value As String, ByVal bold As Boolean, ByVal maxChars As Integer, Optional ByVal colorRgb() As Double = Nothing)
         Dim text As String = AsciiText(value, maxChars)
+        If colorRgb IsNot Nothing AndAlso colorRgb.Length = 3 Then
+            page.Content.Append(FormatRgb(colorRgb)).Append(" rg ")
+        End If
         page.Content.Append("BT /").Append(If(bold, "F2", "F1")).Append(" ").Append(Number(size)).Append(" Tf ")
-        page.Content.Append(Number(x)).Append(" ").Append(Number(y)).Append(" Td (").Append(PdfEscape(text)).Append(") Tj ET").Append(ControlChars.Lf)
+        page.Content.Append(Number(x)).Append(" ").Append(Number(y)).Append(" Td (").Append(PdfEscape(text)).Append(") Tj ET")
+        If colorRgb IsNot Nothing AndAlso colorRgb.Length = 3 Then
+            page.Content.Append(" 0 g")
+        End If
+        page.Content.Append(ControlChars.Lf)
     End Sub
 
     Private Shared Sub DrawLine(ByVal page As PdfPage, ByVal x1 As Double, ByVal y1 As Double, ByVal x2 As Double, ByVal y2 As Double, ByVal gray As Double)
@@ -194,9 +237,21 @@ Private NotInheritable Class BackupSummaryPdfWriter
         page.Content.Append(Number(gray)).Append(" G ").Append(Number(x)).Append(" ").Append(Number(y)).Append(" ").Append(Number(width)).Append(" ").Append(Number(height)).Append(" re S").Append(ControlChars.Lf)
     End Sub
 
+    Private Shared Sub StrokeRectangleRgb(ByVal page As PdfPage, ByVal x As Double, ByVal y As Double, ByVal width As Double, ByVal height As Double, ByVal colorRgb() As Double)
+        page.Content.Append(FormatRgb(colorRgb)).Append(" RG ").Append(Number(x)).Append(" ").Append(Number(y)).Append(" ").Append(Number(width)).Append(" ").Append(Number(height)).Append(" re S 0 G").Append(ControlChars.Lf)
+    End Sub
+
     Private Shared Sub FillRectangle(ByVal page As PdfPage, ByVal x As Double, ByVal y As Double, ByVal width As Double, ByVal height As Double, ByVal gray As Double)
         page.Content.Append(Number(gray)).Append(" g ").Append(Number(x)).Append(" ").Append(Number(y)).Append(" ").Append(Number(width)).Append(" ").Append(Number(height)).Append(" re f 0 g").Append(ControlChars.Lf)
     End Sub
+
+    Private Shared Sub FillRectangleRgb(ByVal page As PdfPage, ByVal x As Double, ByVal y As Double, ByVal width As Double, ByVal height As Double, ByVal colorRgb() As Double)
+        page.Content.Append(FormatRgb(colorRgb)).Append(" rg ").Append(Number(x)).Append(" ").Append(Number(y)).Append(" ").Append(Number(width)).Append(" ").Append(Number(height)).Append(" re f 0 g").Append(ControlChars.Lf)
+    End Sub
+
+    Private Shared Function FormatRgb(ByVal values() As Double) As String
+        Return Number(values(0)) & " " & Number(values(1)) & " " & Number(values(2))
+    End Function
 
     Private Shared Function Number(ByVal value As Double) As String
         Return value.ToString("0.##", Invariant)
