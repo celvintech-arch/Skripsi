@@ -425,8 +425,8 @@ BEGIN
         UPDATE dbo.BackupContentVerificationJob
         SET Status = 'CLAIMED',
             StartedAt = COALESCE(StartedAt, SYSDATETIME()),
-            LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
-            ProgressMessage = 'Agent sedang menghitung digest SHA-256 level-1 pada database backup'
+            LeaseExpiresAt = DATEADD(MINUTE, 30, SYSDATETIME()),
+            ProgressMessage = 'Memulai pemeriksaan isi data pada database backup'
         WHERE VerificationId = @id;
     END;
     COMMIT;
@@ -460,8 +460,8 @@ BEGIN
     BEGIN
         UPDATE dbo.BackupContentVerificationJob
         SET Status = 'PROCESSING',
-            LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
-            ProgressMessage = 'Membandingkan digest SHA-256 level-1 antara database aktif dan backup'
+            LeaseExpiresAt = DATEADD(MINUTE, 30, SYSDATETIME()),
+            ProgressMessage = 'Membandingkan isi data antara database aktif dan backup'
         WHERE VerificationId = @VerificationId AND AgentId = @agent;
         IF @@ROWCOUNT <> 1 THROW 51306, 'VerificationId tidak ditemukan untuk agent ini.', 1;
     END;
@@ -511,8 +511,15 @@ BEGIN
     LEFT JOIN #LivePeriodDigests l ON l.ThAkdk = b.ThAkdk AND l.TableName = b.TableName
     GROUP BY b.ThAkdk;
 
-    DELETE FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId;
-    DELETE FROM dbo.BackupContentVerificationDiff WHERE VerificationId = @VerificationId;
+    DELETE p
+    FROM dbo.BackupContentVerificationPeriod p
+    JOIN @backup b ON b.ThAkdk = p.ThAkdk AND b.TableName = p.TableName
+    WHERE p.VerificationId = @VerificationId;
+
+    DELETE d
+    FROM dbo.BackupContentVerificationDiff d
+    JOIN @backup b ON b.ThAkdk = d.ThAkdk AND b.TableName = d.TableName
+    WHERE d.VerificationId = @VerificationId;
 
     INSERT dbo.BackupContentVerificationPeriod
     (
@@ -548,13 +555,14 @@ BEGIN
     UPDATE dbo.BackupContentVerificationJob
     SET MatchedTables = @matched,
         MismatchedTables = @mismatched,
-        ProgressMessage = CASE WHEN @mismatched > 0 THEN CONCAT('Ditemukan ', @mismatched, ' tabel dengan perbedaan digest; melakukan drill-down bucket Merkle...') ELSE 'Seluruh digest level-1 sesuai' END
+        ProgressMessage = CASE WHEN @mismatched > 0 THEN CONCAT('Ditemukan ', @mismatched, ' tabel dengan perbedaan isi; memeriksa rincian...') ELSE 'Pemeriksaan isi data sesuai' END
     WHERE VerificationId = @VerificationId;
 
-    SELECT @VerificationId AS VerificationId, ThAkdk, TableName, LiveRowCount, BackupRowCount, LiveDigest, BackupDigest, Status
-    FROM dbo.BackupContentVerificationPeriod
-    WHERE VerificationId = @VerificationId AND Status = 'MISMATCH'
-    ORDER BY ThAkdk DESC, TableName;
+    SELECT @VerificationId AS VerificationId, p.ThAkdk, p.TableName, p.LiveRowCount, p.BackupRowCount, p.LiveDigest, p.BackupDigest, p.Status
+    FROM dbo.BackupContentVerificationPeriod p
+    JOIN @backup b ON b.ThAkdk = p.ThAkdk AND b.TableName = p.TableName
+    WHERE p.VerificationId = @VerificationId AND p.Status = 'MISMATCH'
+    ORDER BY p.ThAkdk DESC, p.TableName;
 END;
 GO
 
@@ -581,8 +589,8 @@ BEGIN
     IF @cleanTable NOT IN ('tbio01','treg','tkrs06','t_absensi14') THROW 51301, 'Nama tabel tidak valid.', 1;
 
     UPDATE dbo.BackupContentVerificationJob
-    SET LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
-        ProgressMessage = CONCAT('Membandingkan bucket Merkle TA ', @ThAkdk, ' tabel ', @cleanTable)
+    SET LeaseExpiresAt = DATEADD(MINUTE, 30, SYSDATETIME()),
+        ProgressMessage = CONCAT('Memeriksa rincian selisih TA ', @ThAkdk, ' tabel ', @cleanTable)
     WHERE VerificationId = @VerificationId;
 
     DECLARE @backupBuckets TABLE (BucketId INT PRIMARY KEY, BackupRowCount BIGINT NOT NULL, BackupDigest CHAR(64) NOT NULL);
@@ -839,7 +847,7 @@ BEGIN
     WHERE VerificationId = @VerificationId AND ThAkdk = @ThAkdk AND TableName = @cleanTable;
 
     UPDATE dbo.BackupContentVerificationJob
-    SET LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
+    SET LeaseExpiresAt = DATEADD(MINUTE, 30, SYSDATETIME()),
         TotalDiffRows = TotalDiffRows + @batchDiffs
     WHERE VerificationId = @VerificationId;
 
@@ -980,7 +988,7 @@ BEGIN
 
     UPDATE dbo.BackupContentVerificationJob
     SET Status = CASE WHEN Status = 'CLAIMED' THEN 'PROCESSING' ELSE Status END,
-        LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
+        LeaseExpiresAt = DATEADD(MINUTE, 30, SYSDATETIME()),
         ProgressMessage = LEFT(ISNULL(NULLIF(LTRIM(RTRIM(@ProgressMessage)), ''), ProgressMessage), 500)
     WHERE VerificationId = @VerificationId
       AND AgentId = @agent

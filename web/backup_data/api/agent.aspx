@@ -768,7 +768,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
   Dim resolvedId As String=""
   Using cmd As New SqlCommand("dbo.sp_AgentComparePeriodDigests",cn)
    cmd.CommandType=CommandType.StoredProcedure
-   cmd.CommandTimeout=300
+   cmd.CommandTimeout=600
    cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
    cmd.Parameters.Add("@VerificationId",SqlDbType.UniqueIdentifier).Value=If(hasVId,CType(vId,Object),DBNull.Value)
    cmd.Parameters.Add("@BackupDigestsJson",SqlDbType.NVarChar,-1).Value=CreateJsonSerializer().Serialize(body("digests"))

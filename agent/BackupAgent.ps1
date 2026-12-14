@@ -751,41 +751,46 @@ function Process-ContentVerificationJobs($database) {
    return
   }
   $tableLabels = @{ 'tbio01' = 'Biodata'; 'treg' = 'Registrasi'; 'tkrs06' = 'KRS'; 't_absensi14' = 'Absensi' }
-  $digests = [Collections.Generic.List[object]]::new()
   $totalPeriods = $periods.Count
-  $totalSteps = [Math]::Max(1, $totalPeriods * $tables.Count)
+  $stepsPerPeriod = $tables.Count + 1
+  $totalSteps = [Math]::Max(1, $totalPeriods * $stepsPerPeriod)
   $stepIndex = 0
+  $periodIndex = 0
   foreach ($ta in $periods) {
+   $periodIndex++
+   $periodDigests = [Collections.Generic.List[object]]::new()
    foreach ($tbl in $tables) {
     $stepIndex++
-    $pct = 5 + [int][Math]::Round((45.0 * $stepIndex) / $totalSteps)
+    $pct = 5 + [int][Math]::Round((88.0 * $stepIndex) / $totalSteps)
     $tblLabel = if ($tableLabels.ContainsKey($tbl)) { $tableLabels[$tbl] } else { $tbl }
-    Update-VerificationProgress $vId ("[$pct%] Memeriksa data backup TA $ta - $tblLabel ($stepIndex/$totalSteps)...") $database.Ready
+    Update-VerificationProgress $vId ("[$pct%] Memeriksa data backup TA $ta - $tblLabel ($periodIndex/$totalPeriods)...") $database.Ready
     $tMeta = $meta.$tbl
     if ($null -ne $tMeta) {
-     [void]$digests.Add((Get-BackupPeriodDigest $cn $ta $tbl ([string]$tMeta.canonicalExpr)))
+     [void]$periodDigests.Add((Get-BackupPeriodDigest $cn $ta $tbl ([string]$tMeta.canonicalExpr)))
     }
    }
-  }
-  Update-VerificationProgress $vId ("[55%] Membandingkan isi data $totalPeriods periode dengan database aktif...") $database.Ready
-  $l1Result = Invoke-AgentApi 'verifydigests' @{ databaseReady = $database.Ready; verificationId = $vId; digests = @($digests) } 600
-  $mismatchedItems = @($l1Result.mismatched)
-  $mismatchedTotal = $mismatchedItems.Count
-  $mismatchedIdx = 0
-  foreach ($m in $mismatchedItems) {
-   $mismatchedIdx++
-   $ta = [string]$m.thAkdk
-   $tbl = [string]$m.tableName
-   $tMeta = $meta.$tbl
-   if ($null -eq $tMeta) { continue }
-   $pct = 60 + [int][Math]::Round((35.0 * $mismatchedIdx) / [Math]::Max(1, $mismatchedTotal))
-   Update-VerificationProgress $vId ("[$pct%] Mencari rincian perbedaan data TA $ta ($mismatchedIdx/$mismatchedTotal)...") $database.Ready
-   $buckets = Get-BackupBucketDigests $cn $ta $tbl ([string]$tMeta.canonicalExpr) $bucketCount
-   $l2Result = Invoke-AgentApi 'verifybuckets' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $ta; tableName = $tbl; buckets = @($buckets) } 600
-   foreach ($mb in @($l2Result.mismatchedBuckets)) {
-    $bid = [int]$mb.bucketId
-    $rows = Get-BackupBucketRows $cn $ta $tbl $tMeta $bid $bucketCount
-    [void](Invoke-AgentApi 'verifyrows' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $ta; tableName = $tbl; bucketIds = @($bid); rows = @($rows) } 600)
+   $stepIndex++
+   $pctCompare = 5 + [int][Math]::Round((88.0 * $stepIndex) / $totalSteps)
+   Update-VerificationProgress $vId ("[$pctCompare%] Membandingkan data TA $ta dengan database aktif ($periodIndex/$totalPeriods)...") $database.Ready
+   $l1Result = Invoke-AgentApi 'verifydigests' @{ databaseReady = $database.Ready; verificationId = $vId; digests = @($periodDigests) } 900
+   $mismatchedItems = @($l1Result.mismatched)
+   $mismatchedTotal = $mismatchedItems.Count
+   $mismatchedIdx = 0
+   foreach ($m in $mismatchedItems) {
+    $mismatchedIdx++
+    $mTa = [string]$m.thAkdk
+    $tbl = [string]$m.tableName
+    $tMeta = $meta.$tbl
+    if ($null -eq $tMeta) { continue }
+    $tblLabel = if ($tableLabels.ContainsKey($tbl)) { $tableLabels[$tbl] } else { $tbl }
+    Update-VerificationProgress $vId ("[$pctCompare%] Mencari rincian perbedaan TA $mTa - $tblLabel ($mismatchedIdx/$mismatchedTotal)...") $database.Ready
+    $buckets = Get-BackupBucketDigests $cn $mTa $tbl ([string]$tMeta.canonicalExpr) $bucketCount
+    $l2Result = Invoke-AgentApi 'verifybuckets' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $mTa; tableName = $tbl; buckets = @($buckets) } 900
+    foreach ($mb in @($l2Result.mismatchedBuckets)) {
+     $bid = [int]$mb.bucketId
+     $rows = Get-BackupBucketRows $cn $mTa $tbl $tMeta $bid $bucketCount
+     [void](Invoke-AgentApi 'verifyrows' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $mTa; tableName = $tbl; bucketIds = @($bid); rows = @($rows) } 900)
+    }
    }
   }
   Update-VerificationProgress $vId ("[98%] Menyimpan hasil pemeriksaan...") $database.Ready
