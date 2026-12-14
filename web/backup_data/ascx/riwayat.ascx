@@ -1422,6 +1422,8 @@ function confirmRestorePeriod(button) {
     var verifyActive = <%= If(ContentVerifyActive, "true", "false") %>;
     var verifyPollInterval = 3500;
     var isVerifyPolling = false;
+    var lastVerifyId = "";
+    var maxVerifyPct = 0;
 
     function renderVerifyBanner(data) {
         var banner = document.getElementById("panelVerifyStatusBanner");
@@ -1444,7 +1446,13 @@ function confirmRestorePeriod(button) {
         var titleEl = document.createElement("strong");
 
         if (data.active) {
-            var pct = Math.max(0, Math.min(100, Number(data.progressPercent || 0)));
+            if (data.verificationId && data.verificationId !== lastVerifyId) {
+                lastVerifyId = data.verificationId;
+                maxVerifyPct = 0;
+            }
+            var rawPct = Math.max(0, Math.min(100, Number(data.progressPercent || 0)));
+            maxVerifyPct = Math.max(maxVerifyPct, rawPct);
+            var pct = maxVerifyPct;
             iconEl.className = "fa fa-spinner fa-spin";
             titleEl.textContent = " Pemeriksaan Isi Data Berjalan (" + taLabel + "): ";
             textWrap.appendChild(iconEl);

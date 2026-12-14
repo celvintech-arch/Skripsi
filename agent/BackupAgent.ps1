@@ -500,7 +500,7 @@ ORDER BY ThAkdk DESC;
  } finally { $rd.Close() }
  return ,$list.ToArray()
 }
-function Get-BackupPeriodDigest([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [string]$CanonicalExpr) {
+function Get-BackupPeriodDigest([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [string]$FastChecksumExpr) {
  $backupTable = $TableName + '_backup'
  $chk = $Cn.CreateCommand()
  $chk.CommandText = "SELECT CASE WHEN OBJECT_ID(@tbl,'U') IS NULL THEN 0 ELSE 1 END"
@@ -508,23 +508,19 @@ function Get-BackupPeriodDigest([System.Data.SqlClient.SqlConnection]$Cn, [strin
  $chk.Parameters['@tbl'].Value = "dbo.$backupTable"
  $exists = [int]$chk.ExecuteScalar()
  if ($exists -eq 0) {
-  return [pscustomobject]@{ thAkdk = $ThAkdk; tableName = $TableName; rowCount = 0L; digestHash = '6e3b17623e73f7bc24b5d1ee9304f478d56ef32e59f9688df74eb778ca65f97e' }
+  return [pscustomobject]@{ thAkdk = $ThAkdk; tableName = $TableName; rowCount = 0L; digestHash = 'd77147e7dc24992c252304a2dd7c3711df4613f9f6875760b0b6a29300d4a37e' }
  }
- $hashAgg = @"
+ $fastAgg = @"
 SELECT
- COUNT_BIG(H) AS RowCnt,
+ COUNT_BIG(Bc) AS RowCnt,
  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
-  CONVERT(VARCHAR(30), COUNT_BIG(H)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+  CONVERT(VARCHAR(30), COUNT_BIG(Bc)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
  )), 2)) AS DigestHash
-FROM Hashed
+FROM FastRows
 "@
  if ($TableName -eq 'tbio01') {
   $sql = @"
@@ -533,21 +529,23 @@ FROM Hashed
  UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
  UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta
 ),
-Hashed AS (
- SELECT HASHBYTES('SHA2_256', $CanonicalExpr) AS H
+FastRows AS (
+ SELECT BINARY_CHECKSUM($FastChecksumExpr) AS Bc,
+        CHECKSUM($FastChecksumExpr) AS Cs
  FROM PeriodNims pn
  JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
 )
-$hashAgg;
+$fastAgg;
 "@
  } else {
   $sql = @"
-;WITH Hashed AS (
- SELECT HASHBYTES('SHA2_256', $CanonicalExpr) AS H
+;WITH FastRows AS (
+ SELECT BINARY_CHECKSUM($FastChecksumExpr) AS Bc,
+        CHECKSUM($FastChecksumExpr) AS Cs
  FROM dbo.[$backupTable] src
  WHERE src.th_akdk = @ta
 )
-$hashAgg;
+$fastAgg;
 "@
  }
  $cmd = $Cn.CreateCommand()
@@ -745,9 +743,20 @@ function Process-ContentVerificationJobs($database) {
  $cn.Open()
  try {
   $periods = Get-BackupPeriodsList $cn $targetTa
+  $skipSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  if ([string]::IsNullOrWhiteSpace($targetTa) -and $null -ne $claim.skipPeriods) {
+   foreach ($spTa in @($claim.skipPeriods)) {
+    $cleanSp = [string]$spTa
+    if (-not [string]::IsNullOrWhiteSpace($cleanSp)) { [void]$skipSet.Add($cleanSp.Trim()) }
+   }
+  }
+  if ($skipSet.Count -gt 0) {
+   $periods = @($periods | Where-Object { -not $skipSet.Contains($_) })
+   Write-AgentLog ("Verifikasi isi melewati $($skipSet.Count) periode yang sudah cocok & tidak berubah.")
+  }
   if ($periods.Count -eq 0) {
-   [void](Invoke-AgentApi 'verifycomplete' @{ databaseReady = $database.Ready; verificationId = $vId; success = $true } 600)
-   Write-AgentLog ('Verifikasi isi job ' + $vId + ' selesai: tidak ada periode di database backup.')
+   $done = Invoke-AgentApi 'verifycomplete' @{ databaseReady = $database.Ready; verificationId = $vId; success = $true } 600
+   Write-AgentLog ('Verifikasi isi job ' + $vId + ' selesai: seluruh periode sudah terverifikasi dan sesuai.')
    return
   }
   $tableLabels = @{ 'tbio01' = 'Biodata'; 'treg' = 'Registrasi'; 'tkrs06' = 'KRS'; 't_absensi14' = 'Absensi' }
@@ -766,7 +775,8 @@ function Process-ContentVerificationJobs($database) {
     Update-VerificationProgress $vId ("[$pct%] Memeriksa data backup TA $ta - $tblLabel ($periodIndex/$totalPeriods)...") $database.Ready
     $tMeta = $meta.$tbl
     if ($null -ne $tMeta) {
-     [void]$periodDigests.Add((Get-BackupPeriodDigest $cn $ta $tbl ([string]$tMeta.canonicalExpr)))
+     $fastColExpr = if (-not [string]::IsNullOrWhiteSpace([string]$tMeta.fastChecksumExpr)) { [string]$tMeta.fastChecksumExpr } else { [string]$tMeta.canonicalExpr }
+     [void]$periodDigests.Add((Get-BackupPeriodDigest $cn $ta $tbl $fastColExpr))
     }
    }
    $stepIndex++

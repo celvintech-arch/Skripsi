@@ -110,7 +110,8 @@ CREATE OR ALTER PROCEDURE dbo.sp_GetCanonicalTableMetadata
     @IsBackupTable BIT = 0,
     @CanonicalExpr NVARCHAR(MAX) OUTPUT,
     @KeyExpr NVARCHAR(MAX) OUTPUT,
-    @PreviewSelectExpr NVARCHAR(MAX) OUTPUT
+    @PreviewSelectExpr NVARCHAR(MAX) OUTPUT,
+    @FastChecksumExpr NVARCHAR(MAX) = NULL OUTPUT
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -123,6 +124,20 @@ BEGIN
     IF @objId IS NULL
         THROW 51302, 'Tabel target untuk metadata hash tidak ditemukan.', 1;
 
+    /* Deteksi apakah tabel memiliki kolom LOB besar; hindari NVARCHAR(MAX) pada kolom biasa agar hash jauh lebih cepat */
+    DECLARE @hasLob BIT = CASE WHEN EXISTS (
+        SELECT 1
+        FROM sys.columns c
+        JOIN sys.types t ON t.user_type_id = c.user_type_id
+        WHERE c.object_id = @objId
+          AND c.is_computed = 0
+          AND (
+              t.name IN ('text','ntext','image','xml')
+              OR c.max_length = -1
+              OR (t.name IN ('binary','varbinary','varchar','nvarchar') AND c.max_length > 2000)
+          )
+    ) THEN 1 ELSE 0 END;
+
     /* Bangun ekspresi kanonik semua kolom non-computed, non-timestamp urut abjad nama kolom */
     SELECT @CanonicalExpr = STUFF((
         SELECT N' + NCHAR(31) + N''[' + LOWER(c.name) + N']='' + ' +
@@ -131,9 +146,15 @@ BEGIN
                 WHEN t.name IN ('datetime','smalldatetime','datetime2') THEN N'ISNULL(CONVERT(NVARCHAR(33),src.' + QUOTENAME(c.name) + N',126),N''<NULL>'')'
                 WHEN t.name IN ('datetimeoffset') THEN N'ISNULL(CONVERT(NVARCHAR(40),src.' + QUOTENAME(c.name) + N',127),N''<NULL>'')'
                 WHEN t.name IN ('time') THEN N'ISNULL(CONVERT(NVARCHAR(20),src.' + QUOTENAME(c.name) + N',108),N''<NULL>'')'
-                WHEN t.name IN ('binary','varbinary','image') THEN N'ISNULL(CONVERT(NVARCHAR(MAX),src.' + QUOTENAME(c.name) + N',1),N''<NULL>'')'
+                WHEN t.name IN ('binary','varbinary','image') THEN
+                    CASE WHEN t.name = 'image' OR c.max_length = -1 OR c.max_length > 2000
+                         THEN N'ISNULL(CONVERT(NVARCHAR(MAX),src.' + QUOTENAME(c.name) + N',1),N''<NULL>'')'
+                         ELSE N'ISNULL(CONVERT(NVARCHAR(4000),src.' + QUOTENAME(c.name) + N',1),N''<NULL>'')'
+                    END
                 WHEN t.name IN ('float','real') THEN N'ISNULL(CONVERT(NVARCHAR(50),src.' + QUOTENAME(c.name) + N',2),N''<NULL>'')'
-                ELSE N'ISNULL(CONVERT(NVARCHAR(MAX),src.' + QUOTENAME(c.name) + N'),N''<NULL>'')'
+                WHEN t.name IN ('int','bigint','smallint','tinyint','bit','decimal','numeric','money','smallmoney') THEN N'ISNULL(CONVERT(NVARCHAR(60),src.' + QUOTENAME(c.name) + N'),N''<NULL>'')'
+                WHEN t.name IN ('text','ntext','xml') OR c.max_length = -1 OR c.max_length > 2000 THEN N'ISNULL(CONVERT(NVARCHAR(MAX),src.' + QUOTENAME(c.name) + N'),N''<NULL>'')'
+                ELSE N'ISNULL(CONVERT(NVARCHAR(2000),src.' + QUOTENAME(c.name) + N'),N''<NULL>'')'
             END
         FROM sys.columns c
         JOIN sys.types t ON t.user_type_id = c.user_type_id
@@ -147,11 +168,12 @@ BEGIN
     IF @CanonicalExpr IS NULL OR @CanonicalExpr = N''
         THROW 51303, 'Tabel tidak memiliki kolom yang dapat di-hash.', 1;
 
-    SET @CanonicalExpr = N'CONVERT(NVARCHAR(MAX), N'''') + ' + @CanonicalExpr;
+    IF @hasLob = 1
+        SET @CanonicalExpr = N'CONVERT(NVARCHAR(MAX), N'''') + ' + @CanonicalExpr;
 
-    /* Bangun ekspresi Preview JSON ringkas (maks 16 kolom penting atau seluruh kolom) */
+    /* Bangun ekspresi Preview JSON ringkas (kualifikasi src. agar tidak ambigu saat JOIN) */
     SELECT @PreviewSelectExpr = STUFF((
-        SELECT N', ' + QUOTENAME(c.name)
+        SELECT N', src.' + QUOTENAME(c.name)
         FROM sys.columns c
         JOIN sys.types t ON t.user_type_id = c.user_type_id
         WHERE c.object_id = @objId
@@ -203,6 +225,25 @@ BEGIN
 
     IF @KeyExpr IS NULL OR @KeyExpr = N''
         SET @KeyExpr = N'LTRIM(RTRIM(CONVERT(NVARCHAR(100),src.nim1)))';
+
+    /* Bangun daftar kolom untuk agregasi cepat native SQL (BINARY_CHECKSUM + CHECKSUM) pada Level-1 */
+    SELECT @FastChecksumExpr = STUFF((
+        SELECT N', ' +
+            CASE
+                WHEN c.max_length = -1 THEN N'CONVERT(NVARCHAR(4000),src.' + QUOTENAME(c.name) + N')'
+                ELSE N'src.' + QUOTENAME(c.name)
+            END
+        FROM sys.columns c
+        JOIN sys.types t ON t.user_type_id = c.user_type_id
+        WHERE c.object_id = @objId
+          AND c.is_computed = 0
+          AND t.name NOT IN ('timestamp','rowversion','text','ntext','image','xml','geography','geometry','hierarchyid')
+        ORDER BY LOWER(c.name), c.column_id
+        FOR XML PATH(''), TYPE
+    ).value('.', 'NVARCHAR(MAX)'), 1, 2, N'');
+
+    IF @FastChecksumExpr IS NULL OR @FastChecksumExpr = N''
+        SET @FastChecksumExpr = N'src.nim1';
 END;
 GO
 
@@ -244,13 +285,13 @@ BEGIN
     ELSE
         INSERT @tables VALUES ('tbio01'),('treg'),('tkrs06'),('t_absensi14');
 
-    DECLARE @curTable VARCHAR(30), @canonicalExpr NVARCHAR(MAX), @keyExpr NVARCHAR(MAX), @prevExpr NVARCHAR(MAX), @sql NVARCHAR(MAX);
+    DECLARE @curTable VARCHAR(30), @canonicalExpr NVARCHAR(MAX), @keyExpr NVARCHAR(MAX), @prevExpr NVARCHAR(MAX), @fastExpr NVARCHAR(MAX), @sql NVARCHAR(MAX);
     DECLARE cur CURSOR LOCAL FAST_FORWARD FOR SELECT TableName FROM @tables;
     OPEN cur;
     FETCH NEXT FROM cur INTO @curTable;
     WHILE @@FETCH_STATUS = 0
     BEGIN
-        EXEC dbo.sp_GetCanonicalTableMetadata @curTable, 0, @canonicalExpr OUTPUT, @keyExpr OUTPUT, @prevExpr OUTPUT;
+        EXEC dbo.sp_GetCanonicalTableMetadata @curTable, 0, @canonicalExpr OUTPUT, @keyExpr OUTPUT, @prevExpr OUTPUT, @fastExpr OUTPUT;
 
         IF @curTable = 'tbio01'
         BEGIN
@@ -262,8 +303,10 @@ BEGIN
                     UNION
                     SELECT DISTINCT p.ThAkdk, a.nim1 FROM @p p JOIN dbo.t_absensi14 a ON a.th_akdk = p.ThAkdk
                 ),
-                Hashed AS (
-                    SELECT pn.ThAkdk, HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
+                FastRows AS (
+                    SELECT pn.ThAkdk,
+                           BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
+                           CHECKSUM(' + @fastExpr + N') AS Cs
                     FROM PeriodNims pn
                     JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
                 )
@@ -271,27 +314,25 @@ BEGIN
                 SELECT
                     p.ThAkdk,
                     ''tbio01'',
-                    COUNT_BIG(h.H),
+                    COUNT_BIG(f.Bc),
                     LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
-                        CONVERT(VARCHAR(30), COUNT_BIG(h.H)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 1, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 5, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 9, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 13, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 17, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 21, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 25, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 29, 4))), 0))
+                        CONVERT(VARCHAR(30), COUNT_BIG(f.Bc)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(f.Bc), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, f.Bc)), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(f.Cs), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, f.Cs)), 0))
                     )), 2))
                 FROM @p p
-                LEFT JOIN Hashed h ON h.ThAkdk = p.ThAkdk
+                LEFT JOIN FastRows f ON f.ThAkdk = p.ThAkdk
                 GROUP BY p.ThAkdk;';
         END
         ELSE
         BEGIN
             SET @sql = N'
-                ;WITH Hashed AS (
-                    SELECT p.ThAkdk, HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
+                ;WITH FastRows AS (
+                    SELECT p.ThAkdk,
+                           BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
+                           CHECKSUM(' + @fastExpr + N') AS Cs
                     FROM dbo.' + QUOTENAME(@curTable) + N' src
                     JOIN @p p ON p.ThAkdk = src.th_akdk
                 )
@@ -299,20 +340,16 @@ BEGIN
                 SELECT
                     p.ThAkdk,
                     ''' + @curTable + N''',
-                    COUNT_BIG(h.H),
+                    COUNT_BIG(f.Bc),
                     LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
-                        CONVERT(VARCHAR(30), COUNT_BIG(h.H)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 1, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 5, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 9, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 13, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 17, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 21, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 25, 4))), 0)), '':'',
-                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(h.H, 29, 4))), 0))
+                        CONVERT(VARCHAR(30), COUNT_BIG(f.Bc)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(f.Bc), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, f.Bc)), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(f.Cs), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, f.Cs)), 0))
                     )), 2))
                 FROM @p p
-                LEFT JOIN Hashed h ON h.ThAkdk = p.ThAkdk
+                LEFT JOIN FastRows f ON f.ThAkdk = p.ThAkdk
                 GROUP BY p.ThAkdk;';
         END;
 
@@ -364,14 +401,28 @@ BEGIN
       AND CreatedAt < DATEADD(MINUTE, -5, SYSDATETIME());
 
     /* Tandai job verifikasi yang lease-nya kedaluwarsa > 10 menit sebagai FAILED */
+    DECLARE @expired TABLE (VerificationId UNIQUEIDENTIFIER PRIMARY KEY);
     UPDATE dbo.BackupContentVerificationJob
     SET Status = 'FAILED',
         CompletedAt = SYSDATETIME(),
         LeaseExpiresAt = NULL,
         ErrorMessage = 'Batas waktu tunggu verifikasi oleh agent kedaluwarsa.'
+    OUTPUT INSERTED.VerificationId INTO @expired(VerificationId)
     WHERE AgentId = @agent
       AND Status IN ('CLAIMED', 'PROCESSING')
       AND LeaseExpiresAt < SYSDATETIME();
+
+    DECLARE @eid UNIQUEIDENTIFIER;
+    DECLARE curE CURSOR LOCAL FAST_FORWARD FOR SELECT VerificationId FROM @expired;
+    OPEN curE;
+    FETCH NEXT FROM curE INTO @eid;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        EXEC dbo.sp_FlushContentVerificationInventory @VerificationId = @eid, @AgentId = @agent, @OnlyNonMismatch = 0;
+        FETCH NEXT FROM curE INTO @eid;
+    END;
+    CLOSE curE;
+    DEALLOCATE curE;
 
     /* Reuse job WAITING/CLAIMED/PROCESSING yang masih aktif dengan cakupan sama */
     SELECT TOP(1) @id = VerificationId
@@ -461,7 +512,7 @@ BEGIN
         UPDATE dbo.BackupContentVerificationJob
         SET Status = 'PROCESSING',
             LeaseExpiresAt = DATEADD(MINUTE, 30, SYSDATETIME()),
-            ProgressMessage = 'Membandingkan isi data antara database aktif dan backup'
+            ProgressMessage = CASE WHEN ProgressMessage LIKE '\[%\]%' ESCAPE '\' THEN ProgressMessage ELSE 'Membandingkan isi data antara database aktif dan backup' END
         WHERE VerificationId = @VerificationId AND AgentId = @agent;
         IF @@ROWCOUNT <> 1 THROW 51306, 'VerificationId tidak ditemukan untuk agent ini.', 1;
     END;
@@ -555,8 +606,11 @@ BEGIN
     UPDATE dbo.BackupContentVerificationJob
     SET MatchedTables = @matched,
         MismatchedTables = @mismatched,
-        ProgressMessage = CASE WHEN @mismatched > 0 THEN CONCAT('Ditemukan ', @mismatched, ' tabel dengan perbedaan isi; memeriksa rincian...') ELSE 'Pemeriksaan isi data sesuai' END
+        ProgressMessage = CASE WHEN ProgressMessage LIKE '\[%\]%' ESCAPE '\' THEN ProgressMessage WHEN @mismatched > 0 THEN CONCAT('Ditemukan ', @mismatched, ' tabel dengan perbedaan isi; memeriksa rincian...') ELSE 'Pemeriksaan isi data sesuai' END
     WHERE VerificationId = @VerificationId;
+
+    /* Checkpoint otomatis untuk periode yang seluruh 4 tabelnya cocok/terarsip */
+    EXEC dbo.sp_FlushContentVerificationInventory @VerificationId = @VerificationId, @AgentId = @agent, @OnlyNonMismatch = 1;
 
     SELECT @VerificationId AS VerificationId, p.ThAkdk, p.TableName, p.LiveRowCount, p.BackupRowCount, p.LiveDigest, p.BackupDigest, p.Status
     FROM dbo.BackupContentVerificationPeriod p
@@ -590,7 +644,7 @@ BEGIN
 
     UPDATE dbo.BackupContentVerificationJob
     SET LeaseExpiresAt = DATEADD(MINUTE, 30, SYSDATETIME()),
-        ProgressMessage = CONCAT('Memeriksa rincian selisih TA ', @ThAkdk, ' tabel ', @cleanTable)
+        ProgressMessage = CASE WHEN ProgressMessage LIKE '\[%\]%' ESCAPE '\' THEN ProgressMessage ELSE CONCAT('Memeriksa rincian selisih TA ', @ThAkdk, ' tabel ', @cleanTable) END
     WHERE VerificationId = @VerificationId;
 
     DECLARE @backupBuckets TABLE (BucketId INT PRIMARY KEY, BackupRowCount BIGINT NOT NULL, BackupDigest CHAR(64) NOT NULL);
@@ -855,7 +909,55 @@ BEGIN
 END;
 GO
 
-/* 12. Selesaikan Job Verifikasi & Mutakhirkan Status pada BackupAgentPeriodInventory */
+/* 12. Checkpoint & Penyelesaian Job Verifikasi -> Mutakhirkan BackupAgentPeriodInventory */
+CREATE OR ALTER PROCEDURE dbo.sp_FlushContentVerificationInventory
+    @VerificationId UNIQUEIDENTIFIER,
+    @AgentId UNIQUEIDENTIFIER,
+    @OnlyNonMismatch BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    ;WITH PeriodAgg AS (
+        SELECT
+            p.ThAkdk,
+            CASE
+                WHEN MAX(CASE WHEN p.Status = 'MISMATCH' THEN 1 ELSE 0 END) = 1 THEN 'CONTENT_MISMATCH'
+                WHEN MAX(CASE WHEN p.Status = 'ARCHIVED' THEN 1 ELSE 0 END) = 1 THEN 'ARCHIVED'
+                ELSE 'CONTENT_MATCH'
+            END AS NewContentStatus,
+            SUM(p.MismatchRowCount) AS TotalMismatchRows,
+            LOWER(CONVERT(CHAR(64), HASHBYTES('SHA2_256', (
+                SELECT p2.TableName + ':' + ISNULL(p2.BackupDigest, '') + ';'
+                FROM dbo.BackupContentVerificationPeriod p2
+                WHERE p2.VerificationId = @VerificationId AND p2.ThAkdk = p.ThAkdk
+                ORDER BY p2.TableName
+                FOR XML PATH(''), TYPE
+            ).value('.', 'NVARCHAR(MAX)')), 2)) AS CombinedDigest
+        FROM dbo.BackupContentVerificationPeriod p
+        WHERE p.VerificationId = @VerificationId
+        GROUP BY p.ThAkdk
+        HAVING COUNT(*) >= 4
+           AND (@OnlyNonMismatch = 0 OR MAX(CASE WHEN p.Status = 'MISMATCH' THEN 1 ELSE 0 END) = 0)
+    )
+    UPDATE inv
+    SET inv.ContentStatus = pa.NewContentStatus,
+        inv.ContentMismatchCount = pa.TotalMismatchRows,
+        inv.ContentVerifiedAt = SYSDATETIME(),
+        inv.ContentDigest = pa.CombinedDigest,
+        inv.VerificationStatus = CASE
+            WHEN pa.NewContentStatus = 'CONTENT_MISMATCH' THEN 'MISMATCH'
+            WHEN pa.NewContentStatus = 'ARCHIVED' THEN 'ARCHIVED'
+            WHEN inv.StudentCount = ISNULL(inv.LiveStudentCount, 0) THEN 'VERIFIED'
+            ELSE inv.VerificationStatus
+        END,
+        inv.VerifiedAt = SYSDATETIME()
+    FROM dbo.BackupAgentPeriodInventory inv
+    JOIN PeriodAgg pa ON pa.ThAkdk = inv.ThAkdk
+    WHERE inv.AgentId = @AgentId;
+END;
+GO
+
 CREATE OR ALTER PROCEDURE dbo.sp_AgentCompleteContentVerification
     @ApiKey NVARCHAR(256),
     @VerificationId UNIQUEIDENTIFIER,
@@ -881,63 +983,34 @@ BEGIN
             ErrorMessage = LEFT(ISNULL(NULLIF(LTRIM(RTRIM(@ErrorMessage)), ''), 'Verifikasi isi data gagal.'), 2000),
             ProgressMessage = NULL
         WHERE VerificationId = @VerificationId;
+
+        /* Simpan periode yang sudah sempat selesai diperiksa sebelum gagal */
+        EXEC dbo.sp_FlushContentVerificationInventory @VerificationId = @VerificationId, @AgentId = @agent, @OnlyNonMismatch = 0;
     END
     ELSE
     BEGIN
         DECLARE @matched INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId AND Status IN ('MATCH','ARCHIVED'));
         DECLARE @mismatched INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId AND Status = 'MISMATCH');
         DECLARE @diffRows INT = (SELECT ISNULL(SUM(CASE WHEN MismatchRowCount > 0 THEN MismatchRowCount ELSE ABS(LiveRowCount - BackupRowCount) END), 0) FROM dbo.BackupContentVerificationPeriod WHERE VerificationId = @VerificationId AND Status = 'MISMATCH');
+        DECLARE @alreadyMatched INT = (SELECT COUNT(*) FROM dbo.BackupAgentPeriodInventory WHERE AgentId = @agent AND ContentStatus IN ('CONTENT_MATCH','ARCHIVED'));
 
         UPDATE dbo.BackupContentVerificationJob
         SET Status = 'SUCCESS',
-            MatchedTables = @matched,
+            MatchedTables = CASE WHEN @matched = 0 AND @mismatched = 0 AND @alreadyMatched > 0 THEN @alreadyMatched * 4 ELSE @matched END,
             MismatchedTables = @mismatched,
             TotalDiffRows = CASE WHEN TotalDiffRows > @diffRows THEN TotalDiffRows ELSE @diffRows END,
             CompletedAt = SYSDATETIME(),
             LeaseExpiresAt = NULL,
             ErrorMessage = NULL,
             ProgressMessage = CASE
-                WHEN @mismatched = 0 THEN CONCAT('Verifikasi SHA-256 selesai: ', @matched, ' tabel periode cocok 100%.')
-                ELSE CONCAT('Verifikasi SHA-256 selesai: ditemukan selisih isi pada ', @mismatched, ' tabel periode.')
+                WHEN @matched = 0 AND @mismatched = 0 AND @alreadyMatched > 0 THEN CONCAT('Pemeriksaan selesai: seluruh ', @alreadyMatched, ' periode sudah terverifikasi dan sesuai.')
+                WHEN @mismatched = 0 THEN CONCAT('Pemeriksaan selesai: ', @matched, ' tabel periode cocok 100%.')
+                ELSE CONCAT('Pemeriksaan selesai: ditemukan selisih isi pada ', @mismatched, ' tabel periode.')
             END
         WHERE VerificationId = @VerificationId;
 
         /* Mutakhirkan BackupAgentPeriodInventory berdasarkan hasil verifikasi isi per periode */
-        ;WITH PeriodAgg AS (
-            SELECT
-                p.ThAkdk,
-                CASE
-                    WHEN MAX(CASE WHEN p.Status = 'MISMATCH' THEN 1 ELSE 0 END) = 1 THEN 'CONTENT_MISMATCH'
-                    WHEN MAX(CASE WHEN p.Status = 'ARCHIVED' THEN 1 ELSE 0 END) = 1 THEN 'ARCHIVED'
-                    ELSE 'CONTENT_MATCH'
-                END AS NewContentStatus,
-                SUM(p.MismatchRowCount) AS TotalMismatchRows,
-                LOWER(CONVERT(CHAR(64), HASHBYTES('SHA2_256', (
-                    SELECT p2.TableName + ':' + ISNULL(p2.BackupDigest, '') + ';'
-                    FROM dbo.BackupContentVerificationPeriod p2
-                    WHERE p2.VerificationId = @VerificationId AND p2.ThAkdk = p.ThAkdk
-                    ORDER BY p2.TableName
-                    FOR XML PATH(''), TYPE
-                ).value('.', 'NVARCHAR(MAX)')), 2)) AS CombinedDigest
-            FROM dbo.BackupContentVerificationPeriod p
-            WHERE p.VerificationId = @VerificationId
-            GROUP BY p.ThAkdk
-        )
-        UPDATE inv
-        SET inv.ContentStatus = pa.NewContentStatus,
-            inv.ContentMismatchCount = pa.TotalMismatchRows,
-            inv.ContentVerifiedAt = SYSDATETIME(),
-            inv.ContentDigest = pa.CombinedDigest,
-            inv.VerificationStatus = CASE
-                WHEN pa.NewContentStatus = 'CONTENT_MISMATCH' THEN 'MISMATCH'
-                WHEN pa.NewContentStatus = 'ARCHIVED' THEN 'ARCHIVED'
-                WHEN inv.StudentCount = ISNULL(inv.LiveStudentCount, 0) THEN 'VERIFIED'
-                ELSE inv.VerificationStatus
-            END,
-            inv.VerifiedAt = SYSDATETIME()
-        FROM dbo.BackupAgentPeriodInventory inv
-        JOIN PeriodAgg pa ON pa.ThAkdk = inv.ThAkdk
-        WHERE inv.AgentId = @agent;
+        EXEC dbo.sp_FlushContentVerificationInventory @VerificationId = @VerificationId, @AgentId = @agent, @OnlyNonMismatch = 0;
     END;
     COMMIT;
 
@@ -959,17 +1032,31 @@ BEGIN
     IF @agent IS NULL THROW 51103, 'Node backup utama belum didaftarkan.', 1;
 
     DECLARE @msg NVARCHAR(2000) = CONCAT(N'Dibatalkan oleh operator (', ISNULL(NULLIF(LTRIM(RTRIM(@CancelledBy)), ''), N'System'), N').');
+    DECLARE @cancelled TABLE (VerificationId UNIQUEIDENTIFIER PRIMARY KEY);
 
     UPDATE dbo.BackupContentVerificationJob
     SET Status = 'FAILED',
         CompletedAt = SYSDATETIME(),
         LeaseExpiresAt = NULL,
         ErrorMessage = @msg
+    OUTPUT INSERTED.VerificationId INTO @cancelled(VerificationId)
     WHERE AgentId = @agent
       AND Status IN ('WAITING', 'CLAIMED', 'PROCESSING')
       AND (@VerificationId IS NULL OR VerificationId = @VerificationId);
 
-    SELECT @@ROWCOUNT AS CancelledCount;
+    DECLARE @cid UNIQUEIDENTIFIER;
+    DECLARE curC CURSOR LOCAL FAST_FORWARD FOR SELECT VerificationId FROM @cancelled;
+    OPEN curC;
+    FETCH NEXT FROM curC INTO @cid;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        EXEC dbo.sp_FlushContentVerificationInventory @VerificationId = @cid, @AgentId = @agent, @OnlyNonMismatch = 0;
+        FETCH NEXT FROM curC INTO @cid;
+    END;
+    CLOSE curC;
+    DEALLOCATE curC;
+
+    SELECT COUNT(*) AS CancelledCount FROM @cancelled;
 END;
 GO
 
@@ -1019,14 +1106,28 @@ BEGIN
       AND Status = 'WAITING'
       AND CreatedAt < DATEADD(MINUTE, -5, SYSDATETIME());
 
+    DECLARE @expired TABLE (VerificationId UNIQUEIDENTIFIER PRIMARY KEY);
     UPDATE dbo.BackupContentVerificationJob
     SET Status = 'FAILED',
         CompletedAt = SYSDATETIME(),
         LeaseExpiresAt = NULL,
         ErrorMessage = 'Batas waktu tunggu verifikasi oleh agent kedaluwarsa.'
+    OUTPUT INSERTED.VerificationId INTO @expired(VerificationId)
     WHERE AgentId = @agent
       AND Status IN ('CLAIMED', 'PROCESSING')
       AND LeaseExpiresAt < SYSDATETIME();
+
+    DECLARE @eid UNIQUEIDENTIFIER;
+    DECLARE curE CURSOR LOCAL FAST_FORWARD FOR SELECT VerificationId FROM @expired;
+    OPEN curE;
+    FETCH NEXT FROM curE INTO @eid;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        EXEC dbo.sp_FlushContentVerificationInventory @VerificationId = @eid, @AgentId = @agent, @OnlyNonMismatch = 0;
+        FETCH NEXT FROM curE INTO @eid;
+    END;
+    CLOSE curE;
+    DEALLOCATE curE;
 END;
 GO
 
@@ -1039,6 +1140,7 @@ GRANT EXECUTE ON dbo.sp_AgentComparePeriodDigests TO [IIS APPPOOL\DefaultAppPool
 GRANT EXECUTE ON dbo.sp_AgentCompareBucketDigests TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_AgentCompareBucketRows TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_AgentCompleteContentVerification TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_FlushContentVerificationInventory TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_CancelContentVerification TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_AgentUpdateContentVerificationProgress TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_ExpireStaleContentVerification TO [IIS APPPOOL\DefaultAppPool];

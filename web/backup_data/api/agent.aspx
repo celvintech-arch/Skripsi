@@ -729,11 +729,13 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
     Dim pCan=cmd.Parameters.Add("@CanonicalExpr",SqlDbType.NVarChar,-1) : pCan.Direction=ParameterDirection.Output
     Dim pKey=cmd.Parameters.Add("@KeyExpr",SqlDbType.NVarChar,-1) : pKey.Direction=ParameterDirection.Output
     Dim pPrev=cmd.Parameters.Add("@PreviewSelectExpr",SqlDbType.NVarChar,-1) : pPrev.Direction=ParameterDirection.Output
+    Dim pFast=cmd.Parameters.Add("@FastChecksumExpr",SqlDbType.NVarChar,-1) : pFast.Direction=ParameterDirection.Output
     cmd.ExecuteNonQuery()
     Dim item As New Dictionary(Of String,Object)()
     item("canonicalExpr")=Convert.ToString(pCan.Value)
     item("keyExpr")=Convert.ToString(pKey.Value)
     item("previewExpr")=Convert.ToString(pPrev.Value)
+    item("fastChecksumExpr")=Convert.ToString(pFast.Value)
     meta(tName)=item
    End Using
   Next
@@ -751,7 +753,21 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
      Dim targetTa=DbText(rd,"TargetThAkdk")
      Dim bucketCount=Convert.ToInt32(rd("BucketCount"))
      rd.Close()
-     Return New With {.ok=True,.hasJob=True,.verificationId=vId,.targetThAkdk=targetTa,.bucketCount=bucketCount,.tables=New String(){"tbio01","treg","tkrs06","t_absensi14"},.meta=GetCanonicalHashMetadata(cn)}
+     Dim skipPeriods As New List(Of String)()
+     If String.IsNullOrWhiteSpace(targetTa) Then
+      Try
+       Using skipCmd As New SqlCommand("SELECT RTRIM(p.ThAkdk) AS ThAkdk FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND ISNULL(p.ContentStatus,'UNVERIFIED') IN ('CONTENT_MATCH','ARCHIVED') AND p.ContentVerifiedAt IS NOT NULL AND p.UpdatedAt<=p.ContentVerifiedAt AND ISNULL(p.VerificationStatus,'UNVERIFIED')<>'MISMATCH'",cn)
+        Using srd=skipCmd.ExecuteReader()
+         While srd.Read()
+          Dim taVal=srd("ThAkdk").ToString().Trim()
+          If taVal<>"" Then skipPeriods.Add(taVal)
+         End While
+        End Using
+       End Using
+      Catch
+      End Try
+     End If
+     Return New With {.ok=True,.hasJob=True,.verificationId=vId,.targetThAkdk=targetTa,.bucketCount=bucketCount,.skipPeriods=skipPeriods,.tables=New String(){"tbio01","treg","tkrs06","t_absensi14"},.meta=GetCanonicalHashMetadata(cn)}
     End If
    End Using
   End Using
@@ -807,7 +823,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
   Dim mismatchedBuckets As New List(Of Dictionary(Of String,Object))()
   Using cmd As New SqlCommand("dbo.sp_AgentCompareBucketDigests",cn)
    cmd.CommandType=CommandType.StoredProcedure
-   cmd.CommandTimeout=300
+   cmd.CommandTimeout=600
    cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
    cmd.Parameters.Add("@VerificationId",SqlDbType.UniqueIdentifier).Value=vId
    cmd.Parameters.Add("@ThAkdk",SqlDbType.Char,5).Value=thAkdk
@@ -834,7 +850,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
   If Not body.ContainsKey("bucketIds") OrElse Not body.ContainsKey("rows") Then Throw New HttpException(400,"Payload baris bucket tidak lengkap.")
   Using cmd As New SqlCommand("dbo.sp_AgentCompareBucketRows",cn)
    cmd.CommandType=CommandType.StoredProcedure
-   cmd.CommandTimeout=300
+   cmd.CommandTimeout=600
    cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
    cmd.Parameters.Add("@VerificationId",SqlDbType.UniqueIdentifier).Value=vId
    cmd.Parameters.Add("@ThAkdk",SqlDbType.Char,5).Value=thAkdk
