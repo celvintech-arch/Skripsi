@@ -316,11 +316,11 @@ kesehatan agen background, sistem otorisasi peran (RBAC), dan fungsi pembantu (h
         Dim mismatchCount As Integer = If(mismatchCountObj Is Nothing OrElse IsDBNull(mismatchCountObj), 0, Convert.ToInt32(mismatchCountObj))
         Dim tooltip As String = ""
         If contentVerifiedAtObj IsNot Nothing AndAlso Not IsDBNull(contentVerifiedAtObj) Then
-            tooltip = " title='Verifikasi isi SHA-256: " & CDate(contentVerifiedAtObj).ToString("dd MMM yyyy HH:mm") & "'"
+            tooltip = " title='Pemeriksaan isi data: " & CDate(contentVerifiedAtObj).ToString("dd MMM yyyy HH:mm") & "'"
         End If
         Select Case status
             Case "CONTENT_MATCH"
-                Return "<span class='label label-success'" & tooltip & "><i class='fa fa-check-square-o'></i> Isi Cocok (SHA-256)</span>"
+                Return "<span class='label label-success'" & tooltip & "><i class='fa fa-check-square-o'></i> Isi Cocok</span>"
             Case "ARCHIVED"
                 Return "<span class='label label-info'" & tooltip & "><i class='fa fa-archive'></i> Terarsip</span>"
             Case "CONTENT_MISMATCH"

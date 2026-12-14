@@ -587,6 +587,36 @@ Menyajikan:
         End Try
     End Sub
 
+    Private Function ExtractVerifyProgressPercent(status As String, progressMessage As String) As Integer
+        Dim msg As String = If(progressMessage, "").Trim()
+        Dim pctMatch = System.Text.RegularExpressions.Regex.Match(msg, "^\[(\d{1,3})%\]")
+        If pctMatch.Success Then
+            Dim parsed As Integer
+            If Integer.TryParse(pctMatch.Groups(1).Value, parsed) Then
+                Return Math.Min(100, Math.Max(0, parsed))
+            End If
+        End If
+        Dim fracMatch = System.Text.RegularExpressions.Regex.Match(msg, "\((\d+)\s*/\s*(\d+)\)")
+        If fracMatch.Success Then
+            Dim num As Integer, denom As Integer
+            If Integer.TryParse(fracMatch.Groups(1).Value, num) AndAlso Integer.TryParse(fracMatch.Groups(2).Value, denom) AndAlso denom > 0 Then
+                Return Math.Min(95, Math.Max(5, 5 + CInt(Math.Round((45.0 * num) / denom))))
+            End If
+        End If
+        Select Case If(status, "").Trim().ToUpperInvariant()
+            Case "WAITING" : Return 0
+            Case "CLAIMED" : Return 5
+            Case "PROCESSING" : Return 50
+            Case "SUCCESS", "FAILED" : Return 100
+            Case Else : Return 0
+        End Select
+    End Function
+
+    Private Function CleanVerifyProgressMessage(progressMessage As String) As String
+        Dim msg As String = If(progressMessage, "").Trim()
+        Return System.Text.RegularExpressions.Regex.Replace(msg, "^\[\d{1,3}%\]\s*", "")
+    End Function
+
     Private Sub WriteContentVerificationStatusJson()
         ExpireStaleContentVerificationJobs()
         Dim job = GetLatestContentVerificationJob()
@@ -607,6 +637,7 @@ Menyajikan:
             payload("status") = ""
             payload("targetThAkdk") = ""
             payload("progressMessage") = ""
+            payload("progressPercent") = 0
             payload("errorMessage") = ""
             payload("matchedTables") = 0
             payload("mismatchedTables") = 0
@@ -621,11 +652,13 @@ Menyajikan:
             Dim isActive As Boolean = (jStatus = "WAITING" OrElse jStatus = "CLAIMED" OrElse jStatus = "PROCESSING")
             Dim ageSec As Integer = If(IsDBNull(job("CreatedAt")), 0, Math.Max(0, CInt((DateTime.Now - CDate(job("CreatedAt"))).TotalSeconds)))
             Dim rawTa As String = If(IsDBNull(job("TargetThAkdk")), "", Convert.ToString(job("TargetThAkdk")).Trim())
+            Dim rawProgressMsg As String = If(IsDBNull(job("ProgressMessage")), "", Convert.ToString(job("ProgressMessage")))
             payload("active") = isActive
             payload("verificationId") = Convert.ToString(job("VerificationId"))
             payload("status") = jStatus
             payload("targetThAkdk") = rawTa
-            payload("progressMessage") = If(IsDBNull(job("ProgressMessage")), "", Convert.ToString(job("ProgressMessage")))
+            payload("progressMessage") = CleanVerifyProgressMessage(rawProgressMsg)
+            payload("progressPercent") = ExtractVerifyProgressPercent(jStatus, rawProgressMsg)
             payload("errorMessage") = If(IsDBNull(job("ErrorMessage")), "", Convert.ToString(job("ErrorMessage")))
             payload("matchedTables") = Convert.ToInt32(job("MatchedTables"))
             payload("mismatchedTables") = Convert.ToInt32(job("MismatchedTables"))
@@ -659,7 +692,7 @@ Menyajikan:
                 End Using
             End Using
             LoadInventorySummary()
-            litHistoryMessage.Text = "<div class='alert alert-warning alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-ban'></i> <strong>Verifikasi Isi Dibatalkan.</strong> Antrean verifikasi SHA-256 yang tertunda/berjalan telah dibatalkan.</div>"
+            litHistoryMessage.Text = "<div class='alert alert-warning alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-ban'></i> <strong>Pemeriksaan Isi Data Dibatalkan.</strong> Antrean pemeriksaan isi data yang tertunda atau berjalan telah dibatalkan.</div>"
         Catch ex As Exception
             litHistoryMessage.Text = "<div class='alert alert-danger alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><strong>Gagal membatalkan verifikasi:</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
         End Try
@@ -696,12 +729,12 @@ Menyajikan:
                             cmdContent.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
                             cmdContent.ExecuteNonQuery()
                         End Using
-                        litHistoryMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-shield'></i> <strong>Verifikasi Jumlah &amp; Antrean Verifikasi Isi SHA-256 Dimulai.</strong> Pemeriksaan jumlah mahasiswa selesai, dan agen backup kini sedang memverifikasi isi baris via <code>HASHBYTES('SHA2_256')</code> &amp; Bucket Merkle Digest.</div>"
+                        litHistoryMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-shield'></i> <strong>Verifikasi Jumlah &amp; Pemeriksaan Isi Data Dimulai.</strong> Pemeriksaan jumlah mahasiswa selesai, dan layanan backup kini sedang memeriksa kesesuaian isi data.</div>"
                     Catch sqlEx As SqlException When sqlEx.Number = 2812
-                        litHistoryMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Verifikasi Jumlah Selesai.</strong> Untuk verifikasi isi baris SHA-256, jalankan skrip migrasi SQL <code>01_content_verification_migration.sql</code> terlebih dahulu.</div>"
+                        litHistoryMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Verifikasi Jumlah Selesai.</strong> Fitur pemeriksaan isi data belum diaktifkan pada database.</div>"
                     End Try
                 Else
-                    litHistoryMessage.Text = "<div class='alert alert-warning alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Verifikasi Jumlah Selesai, Agen Offline.</strong> Jumlah mahasiswa telah diperiksa, namun verifikasi isi baris SHA-256 tidak dapat dimulai karena agen backup belum siap.</div>"
+                    litHistoryMessage.Text = "<div class='alert alert-warning alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Verifikasi Jumlah Selesai, Layanan Backup Offline.</strong> Jumlah mahasiswa telah diperiksa, namun pemeriksaan isi data tidak dapat dimulai karena layanan backup belum siap.</div>"
                 End If
             End Using
             LoadInventorySummary()
@@ -775,7 +808,7 @@ Menyajikan:
                 If Not IsBackupStaff() Then
                     Throw New ApplicationException("Hanya staf operator backup yang berhak memicu verifikasi isi data.")
                 End If
-                EnsureBackupServiceReady(ReadBackupServiceState(), "Verifikasi isi data SHA-256")
+                EnsureBackupServiceReady(ReadBackupServiceState(), "Pemeriksaan isi data")
                 Using cn As New SqlConnection(connstringLive)
                     Using cmd As New SqlCommand("dbo.sp_RequestContentVerification", cn)
                         cmd.CommandType = CommandType.StoredProcedure
@@ -786,7 +819,7 @@ Menyajikan:
                     End Using
                 End Using
                 LoadInventorySummary()
-                litHistoryMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-shield'></i> <strong>Verifikasi Isi SHA-256 TA " & Server.HtmlEncode(targetTa) & " Dijadwalkan.</strong> Agen backup akan membandingkan digest &amp; baris data pada periode ini.</div>"
+                litHistoryMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-shield'></i> <strong>Pemeriksaan Isi Data TA " & Server.HtmlEncode(targetTa) & " Dijadwalkan.</strong> Layanan backup sedang memeriksa kesesuaian isi data pada periode ini.</div>"
             Catch ex As Exception
                 litHistoryMessage.Text = "<div class='alert alert-danger alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><strong>Verifikasi Isi Gagal:</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
             End Try
@@ -805,6 +838,13 @@ Menyajikan:
         Dim liveCount = If(liveObj Is Nothing OrElse IsDBNull(liveObj), 0, Convert.ToInt32(liveObj))
         Dim backupCount = If(backupObj Is Nothing OrElse IsDBNull(backupObj), 0, Convert.ToInt32(backupObj))
         Return (status = "MISMATCH" AndAlso liveCount > backupCount) OrElse (contentStatus = "CONTENT_MISMATCH" AndAlso liveCount > 0)
+    End Function
+
+    Protected Function CanVerifyPeriodContent(statusObj As Object, contentStatusObj As Object) As Boolean
+        If Not IsBackupStaff() Then Return False
+        Dim status = If(statusObj Is Nothing OrElse IsDBNull(statusObj), "", statusObj.ToString().Trim().ToUpperInvariant())
+        Dim contentStatus = If(contentStatusObj Is Nothing OrElse IsDBNull(contentStatusObj), "", contentStatusObj.ToString().Trim().ToUpperInvariant())
+        Return status = "MISMATCH" OrElse contentStatus = "CONTENT_MISMATCH"
     End Function
 
     Protected Function CanInspectContent(contentStatusObj As Object) As Boolean
@@ -1049,19 +1089,21 @@ Menyajikan:
                     <span class="font-bold" style="font-size: 14px; color: #1e293b;">Pusat Rekonsiliasi &amp; Sinkronisasi Data per Periode</span>
                 </div>
                 <div>
-                    <asp:LinkButton ID="btnCheckVerification" runat="server" CssClass="btn btn-sm btn-default" style="font-size: 12px; font-weight: 600;" OnClick="btnCheckVerification_Click" ToolTip="Cek ulang kesesuaian data backup terhadap data aktif saat ini">
+                    <asp:LinkButton ID="btnCheckVerification" runat="server" CssClass="btn btn-sm btn-default" style="font-size: 12px; font-weight: 600;" OnClick="btnCheckVerification_Click" ToolTip="Periksa kesesuaian jumlah dan isi data seluruh periode">
                         <i class="fa fa-refresh"></i> <span>Cek Verifikasi Sekarang</span>
                     </asp:LinkButton>
                 </div>
             </div>
             <div style="padding: 10px 18px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; font-size: 13px; color: #475569;">
-                <i class="fa fa-info-circle text-primary"></i> Menampilkan perbandingan jumlah mahasiswa sekaligus verifikasi integritas isi baris menggunakan <code>HASHBYTES('SHA2_256')</code> &amp; Bucket/Merkle Digest per semester.
+                <i class="fa fa-info-circle text-primary"></i> Menampilkan perbandingan jumlah mahasiswa serta pemeriksaan kesesuaian isi data antara database aktif dan database backup per semester.
             </div>
             <% If LatestVerifyJob IsNot Nothing Then %>
                 <%
                     Dim jStat As String = Convert.ToString(LatestVerifyJob("Status")).Trim().ToUpperInvariant()
                     Dim jTa As String = If(IsDBNull(LatestVerifyJob("TargetThAkdk")) OrElse String.IsNullOrWhiteSpace(Convert.ToString(LatestVerifyJob("TargetThAkdk"))), "Semua Periode", "TA " & Convert.ToString(LatestVerifyJob("TargetThAkdk")).Trim())
                     Dim jMsg As String = If(IsDBNull(LatestVerifyJob("ProgressMessage")), "", Convert.ToString(LatestVerifyJob("ProgressMessage")))
+                    Dim jPct As Integer = ExtractVerifyProgressPercent(jStat, jMsg)
+                    Dim jCleanMsg As String = CleanVerifyProgressMessage(jMsg)
                     Dim jErr As String = If(IsDBNull(LatestVerifyJob("ErrorMessage")), "", Convert.ToString(LatestVerifyJob("ErrorMessage")))
                     Dim jMatched As Integer = Convert.ToInt32(LatestVerifyJob("MatchedTables"))
                     Dim jMismatched As Integer = Convert.ToInt32(LatestVerifyJob("MismatchedTables"))
@@ -1072,18 +1114,24 @@ Menyajikan:
                     <div id="verifyBannerText" class="verify-banner-text">
                         <% If ContentVerifyActive Then %>
                             <i class="fa fa-spinner fa-spin" aria-hidden="true"></i>
-                            <strong>Verifikasi Isi Berjalan (<%= Server.HtmlEncode(jTa) %>):</strong>
-                            <%= Server.HtmlEncode(If(String.IsNullOrWhiteSpace(jMsg), jStat, jMsg)) %>
+                            <strong>Pemeriksaan Isi Data Berjalan (<%= Server.HtmlEncode(jTa) %>):</strong>
+                            <%= Server.HtmlEncode(If(String.IsNullOrWhiteSpace(jCleanMsg), "Sedang memproses...", jCleanMsg)) %>
+                            <div class="verify-progress-wrap">
+                                <div class="progress verify-progress-track">
+                                    <div id="verifyProgressBar" class="progress-bar progress-bar-striped active verify-progress-bar" role="progressbar" aria-valuenow="<%= jPct %>" aria-valuemin="0" aria-valuemax="100" style="width: <%= jPct %>%;"></div>
+                                </div>
+                                <span id="verifyProgressPct" class="verify-progress-pct"><%= jPct %>%</span>
+                            </div>
                             <% If jStat = "WAITING" AndAlso LatestVerifyAgeSeconds >= 45 Then %>
-                                <span class="verify-banner-stale"><i class="fa fa-exclamation-circle" aria-hidden="true"></i> Agent belum mengambil antrean ini (&gt; 45 detik). Pastikan <code>BackupAgent</code> pada PC backup sedang menyala &amp; terbaru, atau klik Batalkan.</span>
+                                <span class="verify-banner-stale"><i class="fa fa-exclamation-circle" aria-hidden="true"></i> Layanan backup belum memproses permintaan ini (&gt; 45 detik). Pastikan perangkat backup sedang menyala &amp; terhubung, atau klik Batalkan.</span>
                             <% End If %>
                         <% ElseIf jStat = "FAILED" Then %>
                             <i class="fa fa-times-circle" aria-hidden="true"></i>
-                            <strong>Verifikasi Isi Gagal (<%= Server.HtmlEncode(jTa) %>):</strong>
+                            <strong>Pemeriksaan Isi Data Gagal (<%= Server.HtmlEncode(jTa) %>):</strong>
                             <%= Server.HtmlEncode(jErr) %>
                         <% Else %>
                             <i class="fa <%= If(jMismatched > 0, "fa-exclamation-triangle", "fa-shield") %>" aria-hidden="true"></i>
-                            <strong>Verifikasi Isi Terakhir (<%= Server.HtmlEncode(jTa) %>):</strong>
+                            <strong>Pemeriksaan Isi Data Terakhir (<%= Server.HtmlEncode(jTa) %>):</strong>
                             <%= jMatched %> tabel cocok, <%= jMismatched %> tabel selisih (<%= jDiffRows.ToString("N0") %> baris berbeda).
                             <% If Not IsDBNull(LatestVerifyJob("CompletedAt")) Then %>
                                 <span class="verify-banner-meta">&bull; Selesai: <%= CDate(LatestVerifyJob("CompletedAt")).ToString("dd MMM yyyy HH:mm") %></span>
@@ -1099,7 +1147,7 @@ Menyajikan:
                     <% End If %>
                 </div>
             <% End If %>
-            <asp:Button ID="btnRefreshReconciliation" runat="server" Text="Segarkan" CssClass="backup-hidden-postback" CausesValidation="false" UseSubmitBehavior="false" OnClick="btnRefreshReconciliation_Click" />
+            <asp:Button ID="btnRefreshReconciliation" runat="server" Text="Segarkan" CssClass="backup-hidden-postback" style="display:none;" CausesValidation="false" UseSubmitBehavior="false" OnClick="btnRefreshReconciliation_Click" />
             <div class="table-responsive">
                 <asp:GridView ID="gvPeriodInventory" runat="server" AutoGenerateColumns="false" CssClass="table table-striped table-hover history-table" GridLines="None" EmptyDataText="Data inventaris per periode belum tersedia."
                     AllowPaging="true" PageSize="10"
@@ -1120,7 +1168,7 @@ Menyajikan:
                                 <%# VerificationBadge(Eval("VerificationStatus"), Eval("VerifiedAt")) %>
                             </ItemTemplate>
                         </asp:TemplateField>
-                        <asp:TemplateField HeaderText="Verifikasi Isi (SHA-256)" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
+                        <asp:TemplateField HeaderText="Verifikasi Isi Data" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
                             <ItemTemplate>
                                 <%# ContentVerificationBadge(Eval("ContentStatus"), Eval("ContentMismatchCount"), Eval("ContentVerifiedAt")) %>
                             </ItemTemplate>
@@ -1133,8 +1181,8 @@ Menyajikan:
                                         CommandName="VerifyPeriodContent"
                                         CommandArgument='<%# Eval("ThAkdk") %>'
                                         CssClass="btn btn-xs btn-default"
-                                        Visible='<%# IsBackupStaff() %>'
-                                        ToolTip="Jalankan verifikasi isi baris SHA-256 &amp; Merkle digest khusus periode ini">
+                                        Visible='<%# CanVerifyPeriodContent(Eval("VerificationStatus"), Eval("ContentStatus")) %>'
+                                        ToolTip="Periksa kesesuaian isi data khusus untuk periode ini">
                                         <i class="fa fa-shield"></i> Cek Isi
                                     </asp:LinkButton>
                                     <asp:LinkButton ID="btnInspectContent" runat="server"
@@ -1142,7 +1190,7 @@ Menyajikan:
                                         CommandArgument='<%# Eval("ThAkdk") %>'
                                         CssClass='<%# If(Eval("ContentStatus").ToString() = "CONTENT_MISMATCH", "btn btn-xs btn-danger", "btn btn-xs btn-info") %>'
                                         Visible='<%# CanInspectContent(Eval("ContentStatus")) %>'
-                                        ToolTip="Lihat rincian digest tabel dan daftar baris data yang berbeda">
+                                        ToolTip="Lihat rincian tabel dan daftar data yang berbeda">
                                         <i class="fa fa-search"></i> Rincian Isi
                                     </asp:LinkButton>
                                     <asp:LinkButton ID="btnSyncPeriod" runat="server"
@@ -1152,7 +1200,7 @@ Menyajikan:
                                         Visible='<%# CanSyncBackup(Eval("VerificationStatus"), Eval("LiveStudentCount"), Eval("BackupStudents"), Eval("ContentStatus")) %>'
                                         data-ta='<%# Eval("ThAkdk") %>'
                                         OnClientClick="return confirmSyncPeriod(this);"
-                                        ToolTip="Jalankan job backup untuk menyalin ulang data aktif ke database backup">
+                                        ToolTip="Salin ulang data aktif ke database backup untuk periode ini">
                                         <i class="fa fa-refresh"></i> Sinkronkan Backup
                                     </asp:LinkButton>
                                     <asp:LinkButton ID="btnRestorePeriod" runat="server"
@@ -1168,8 +1216,13 @@ Menyajikan:
                                     </asp:LinkButton>
                                     <asp:Label ID="lblVerified" runat="server"
                                         CssClass="text-success small"
-                                        Visible='<%# Eval("VerificationStatus").ToString() = "VERIFIED" AndAlso Eval("ContentStatus").ToString() <> "CONTENT_MISMATCH" %>'>
+                                        Visible='<%# Eval("VerificationStatus").ToString().Trim().ToUpperInvariant() = "VERIFIED" AndAlso Eval("ContentStatus").ToString().Trim().ToUpperInvariant() = "CONTENT_MATCH" %>'>
                                         <i class="fa fa-check"></i> Sesuai
+                                    </asp:Label>
+                                    <asp:Label ID="lblContentPending" runat="server"
+                                        CssClass="text-muted small"
+                                        Visible='<%# (Eval("VerificationStatus").ToString().Trim().ToUpperInvariant() = "VERIFIED" OrElse Eval("VerificationStatus").ToString().Trim().ToUpperInvariant() = "UNVERIFIED") AndAlso Eval("ContentStatus").ToString().Trim().ToUpperInvariant() = "UNVERIFIED" %>'>
+                                        <i class="fa fa-clock-o"></i> Belum Dicek
                                     </asp:Label>
                                     <asp:Literal ID="litManagerStatus" runat="server"
                                         Text='<%# ManagerActionLabel(Eval("VerificationStatus"), Eval("LiveStudentCount"), Eval("BackupStudents")) %>' />
@@ -1190,11 +1243,11 @@ Menyajikan:
             <div class="modal-header" style="background: #f8fafc; border-bottom: 1px solid #e2e8f0;">
                 <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
                 <h4 class="modal-title" id="modalContentDiffTitle">
-                    <i class="fa fa-shield text-primary"></i> Rincian Verifikasi Isi Data (SHA-256 &amp; Merkle Digest) &mdash; TA <%= Server.HtmlEncode(SelectedInspectTa) %>
+                    <i class="fa fa-shield text-primary"></i> Rincian Pemeriksaan Isi Data &mdash; TA <%= Server.HtmlEncode(SelectedInspectTa) %>
                 </h4>
             </div>
             <div class="modal-body" style="max-height: 75vh; overflow-y: auto;">
-                <h5 style="font-weight: 700; color: #1e293b; margin-top: 0;">1. Perbandingan Digest Level-1 per Tabel</h5>
+                <h5 style="font-weight: 700; color: #1e293b; margin-top: 0;">1. Ringkasan Pemeriksaan per Tabel</h5>
                 <div class="table-responsive">
                     <table class="table table-bordered table-condensed table-striped" style="font-size: 12px;">
                         <thead>
@@ -1202,8 +1255,8 @@ Menyajikan:
                                 <th>Tabel</th>
                                 <th class="text-right">Baris Aktif</th>
                                 <th class="text-right">Baris Backup</th>
-                                <th>SHA-256 Digest Aktif</th>
-                                <th>SHA-256 Digest Backup</th>
+                                <th>Kode Pemeriksaan Aktif</th>
+                                <th>Kode Pemeriksaan Backup</th>
                                 <th class="text-center">Status</th>
                                 <th class="text-right">Baris Selisih</th>
                             </tr>
@@ -1243,7 +1296,7 @@ Menyajikan:
                     </table>
                 </div>
 
-                <h5 style="font-weight: 700; color: #1e293b; margin-top: 16px;">2. Rincian Baris Berbeda (Hasil Drill-Down Bucket Merkle)</h5>
+                <h5 style="font-weight: 700; color: #1e293b; margin-top: 16px;">2. Rincian Data yang Berbeda</h5>
                 <div class="table-responsive">
                     <table class="table table-bordered table-condensed table-hover" style="font-size: 12px;">
                         <thead>
@@ -1391,11 +1444,33 @@ function confirmRestorePeriod(button) {
         var titleEl = document.createElement("strong");
 
         if (data.active) {
+            var pct = Math.max(0, Math.min(100, Number(data.progressPercent || 0)));
             iconEl.className = "fa fa-spinner fa-spin";
-            titleEl.textContent = " Verifikasi Isi Berjalan (" + taLabel + "): ";
+            titleEl.textContent = " Pemeriksaan Isi Data Berjalan (" + taLabel + "): ";
             textWrap.appendChild(iconEl);
             textWrap.appendChild(titleEl);
-            textWrap.appendChild(document.createTextNode(data.progressMessage || data.status || "Menunggu agent..."));
+            textWrap.appendChild(document.createTextNode(data.progressMessage || "Menunggu layanan backup..."));
+
+            var progWrap = document.createElement("div");
+            progWrap.className = "verify-progress-wrap";
+            var progTrack = document.createElement("div");
+            progTrack.className = "progress verify-progress-track";
+            var progBar = document.createElement("div");
+            progBar.id = "verifyProgressBar";
+            progBar.className = "progress-bar progress-bar-striped active verify-progress-bar";
+            progBar.setAttribute("role", "progressbar");
+            progBar.setAttribute("aria-valuenow", String(pct));
+            progBar.setAttribute("aria-valuemin", "0");
+            progBar.setAttribute("aria-valuemax", "100");
+            progBar.style.width = pct + "%";
+            progTrack.appendChild(progBar);
+            var progPct = document.createElement("span");
+            progPct.id = "verifyProgressPct";
+            progPct.className = "verify-progress-pct";
+            progPct.textContent = pct + "%";
+            progWrap.appendChild(progTrack);
+            progWrap.appendChild(progPct);
+            textWrap.appendChild(progWrap);
 
             if (data.status === "WAITING" && (data.ageSeconds || 0) >= 45) {
                 var staleEl = document.createElement("span");
@@ -1404,7 +1479,7 @@ function confirmRestorePeriod(button) {
                 warnIcon.className = "fa fa-exclamation-circle";
                 warnIcon.setAttribute("aria-hidden", "true");
                 staleEl.appendChild(warnIcon);
-                staleEl.appendChild(document.createTextNode(" Agent belum mengambil antrean ini (> 45 detik). Pastikan BackupAgent pada PC backup sedang menyala & terbaru, atau klik Batalkan."));
+                staleEl.appendChild(document.createTextNode(" Layanan backup belum memproses permintaan ini (> 45 detik). Pastikan perangkat backup sedang menyala & terhubung, atau klik Batalkan."));
                 textWrap.appendChild(staleEl);
             }
         } else {
@@ -1413,13 +1488,13 @@ function confirmRestorePeriod(button) {
             }
             if (data.status === "FAILED") {
                 iconEl.className = "fa fa-times-circle";
-                titleEl.textContent = " Verifikasi Isi Gagal (" + taLabel + "): ";
+                titleEl.textContent = " Pemeriksaan Isi Data Gagal (" + taLabel + "): ";
                 textWrap.appendChild(iconEl);
                 textWrap.appendChild(titleEl);
-                textWrap.appendChild(document.createTextNode(data.errorMessage || "Verifikasi dihentikan."));
+                textWrap.appendChild(document.createTextNode(data.errorMessage || "Pemeriksaan dihentikan."));
             } else {
                 iconEl.className = (data.mismatchedTables || 0) > 0 ? "fa fa-exclamation-triangle" : "fa fa-shield";
-                titleEl.textContent = " Verifikasi Isi Terakhir (" + taLabel + "): ";
+                titleEl.textContent = " Pemeriksaan Isi Data Terakhir (" + taLabel + "): ";
                 textWrap.appendChild(iconEl);
                 textWrap.appendChild(titleEl);
                 textWrap.appendChild(document.createTextNode((data.matchedTables || 0) + " tabel cocok, " + (data.mismatchedTables || 0) + " tabel selisih (" + Number(data.totalDiffRows || 0).toLocaleString() + " baris berbeda). "));

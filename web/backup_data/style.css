@@ -2088,5 +2088,37 @@ html {
     display: none;
 }
 
+.verify-progress-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 6px;
+    max-width: 460px;
+}
+
+.verify-progress-track {
+    flex: 1;
+    height: 10px;
+    margin-bottom: 0;
+    background-color: #dbeafe;
+    border-radius: 999px;
+    overflow: hidden;
+    box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.verify-progress-bar {
+    background-color: #2563eb;
+    transition: width 0.35s ease;
+}
+
+.verify-progress-pct {
+    font-size: 12px;
+    font-weight: 700;
+    color: #1e40af;
+    min-width: 38px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
 
 

@@ -492,7 +492,7 @@ ORDER BY ThAkdk DESC;
 "@
  $list = [Collections.Generic.List[string]]::new()
  $cmd = $Cn.CreateCommand()
- $cmd.CommandTimeout = 300
+ $cmd.CommandTimeout = 900
  $cmd.CommandText = $sql
  $rd = $cmd.ExecuteReader()
  try {
@@ -551,7 +551,7 @@ $hashAgg;
 "@
  }
  $cmd = $Cn.CreateCommand()
- $cmd.CommandTimeout = 300
+ $cmd.CommandTimeout = 900
  $cmd.CommandText = $sql
  [void]$cmd.Parameters.Add('@ta', [System.Data.SqlDbType]::Char, 5)
  $cmd.Parameters['@ta'].Value = $ThAkdk
@@ -627,7 +627,7 @@ ORDER BY BucketId;
 "@
  }
  $cmd = $Cn.CreateCommand()
- $cmd.CommandTimeout = 300
+ $cmd.CommandTimeout = 900
  $cmd.CommandText = $sql
  [void]$cmd.Parameters.Add('@ta', [System.Data.SqlDbType]::Char, 5)
  $cmd.Parameters['@ta'].Value = $ThAkdk
@@ -698,7 +698,7 @@ ORDER BY Nim1, RowKey;
 "@
  }
  $cmd = $Cn.CreateCommand()
- $cmd.CommandTimeout = 300
+ $cmd.CommandTimeout = 900
  $cmd.CommandText = $sql
  [void]$cmd.Parameters.Add('@ta', [System.Data.SqlDbType]::Char, 5)
  $cmd.Parameters['@ta'].Value = $ThAkdk
@@ -750,27 +750,36 @@ function Process-ContentVerificationJobs($database) {
    Write-AgentLog ('Verifikasi isi job ' + $vId + ' selesai: tidak ada periode di database backup.')
    return
   }
+  $tableLabels = @{ 'tbio01' = 'Biodata'; 'treg' = 'Registrasi'; 'tkrs06' = 'KRS'; 't_absensi14' = 'Absensi' }
   $digests = [Collections.Generic.List[object]]::new()
   $totalPeriods = $periods.Count
-  $periodIndex = 0
+  $totalSteps = [Math]::Max(1, $totalPeriods * $tables.Count)
+  $stepIndex = 0
   foreach ($ta in $periods) {
-   $periodIndex++
-   Update-VerificationProgress $vId ("Menghitung digest SHA-256 database backup TA $ta ($periodIndex/$totalPeriods)...") $database.Ready
    foreach ($tbl in $tables) {
+    $stepIndex++
+    $pct = 5 + [int][Math]::Round((45.0 * $stepIndex) / $totalSteps)
+    $tblLabel = if ($tableLabels.ContainsKey($tbl)) { $tableLabels[$tbl] } else { $tbl }
+    Update-VerificationProgress $vId ("[$pct%] Memeriksa data backup TA $ta - $tblLabel ($stepIndex/$totalSteps)...") $database.Ready
     $tMeta = $meta.$tbl
     if ($null -ne $tMeta) {
      [void]$digests.Add((Get-BackupPeriodDigest $cn $ta $tbl ([string]$tMeta.canonicalExpr)))
     }
    }
   }
-  Update-VerificationProgress $vId ("Membandingkan digest SHA-256 $totalPeriods periode dengan database aktif...") $database.Ready
+  Update-VerificationProgress $vId ("[55%] Membandingkan isi data $totalPeriods periode dengan database aktif...") $database.Ready
   $l1Result = Invoke-AgentApi 'verifydigests' @{ databaseReady = $database.Ready; verificationId = $vId; digests = @($digests) } 600
-  foreach ($m in @($l1Result.mismatched)) {
+  $mismatchedItems = @($l1Result.mismatched)
+  $mismatchedTotal = $mismatchedItems.Count
+  $mismatchedIdx = 0
+  foreach ($m in $mismatchedItems) {
+   $mismatchedIdx++
    $ta = [string]$m.thAkdk
    $tbl = [string]$m.tableName
    $tMeta = $meta.$tbl
    if ($null -eq $tMeta) { continue }
-   Update-VerificationProgress $vId ("Memeriksa selisih bucket Merkle TA $ta ($tbl)...") $database.Ready
+   $pct = 60 + [int][Math]::Round((35.0 * $mismatchedIdx) / [Math]::Max(1, $mismatchedTotal))
+   Update-VerificationProgress $vId ("[$pct%] Mencari rincian perbedaan data TA $ta ($mismatchedIdx/$mismatchedTotal)...") $database.Ready
    $buckets = Get-BackupBucketDigests $cn $ta $tbl ([string]$tMeta.canonicalExpr) $bucketCount
    $l2Result = Invoke-AgentApi 'verifybuckets' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $ta; tableName = $tbl; buckets = @($buckets) } 600
    foreach ($mb in @($l2Result.mismatchedBuckets)) {
@@ -779,6 +788,7 @@ function Process-ContentVerificationJobs($database) {
     [void](Invoke-AgentApi 'verifyrows' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $ta; tableName = $tbl; bucketIds = @($bid); rows = @($rows) } 600)
    }
   }
+  Update-VerificationProgress $vId ("[98%] Menyimpan hasil pemeriksaan...") $database.Ready
   $done = Invoke-AgentApi 'verifycomplete' @{ databaseReady = $database.Ready; verificationId = $vId; success = $true } 600
   Write-AgentLog ('Verifikasi isi job ' + $vId + ' selesai: ' + [string]$done.status + ' | ' + [string]$done.message)
  } catch {
