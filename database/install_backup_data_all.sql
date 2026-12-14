@@ -1581,8 +1581,8 @@ BEGIN
         LOWER(CONVERT(CHAR(64), LTRIM(RTRIM(JSON_VALUE([value], '$.digestHash')))))
     FROM OPENJSON(@BackupBucketsJson);
 
-    DECLARE @canonicalExpr NVARCHAR(MAX), @keyExpr NVARCHAR(MAX), @prevExpr NVARCHAR(MAX), @sql NVARCHAR(MAX);
-    EXEC dbo.sp_GetCanonicalTableMetadata @cleanTable, 0, @canonicalExpr OUTPUT, @keyExpr OUTPUT, @prevExpr OUTPUT;
+    DECLARE @canonicalExpr NVARCHAR(MAX), @keyExpr NVARCHAR(MAX), @prevExpr NVARCHAR(MAX), @fastExpr NVARCHAR(MAX), @sql NVARCHAR(MAX);
+    EXEC dbo.sp_GetCanonicalTableMetadata @cleanTable, 0, @canonicalExpr OUTPUT, @keyExpr OUTPUT, @prevExpr OUTPUT, @fastExpr OUTPUT;
 
     CREATE TABLE #LiveBuckets (BucketId INT PRIMARY KEY, LiveRowCount BIGINT NOT NULL, LiveDigest CHAR(64) NOT NULL);
 
@@ -1594,53 +1594,47 @@ BEGIN
                 UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE th_akdk = @ta
                 UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE th_akdk = @ta
             ),
-            Hashed AS (
+            FastRows AS (
                 SELECT
-                    CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) AS BucketId,
-                    HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
+                    CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
+                    BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
+                    CHECKSUM(' + @fastExpr + N') AS Cs
                 FROM PeriodNims pn
                 JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
             )
             INSERT #LiveBuckets(BucketId, LiveRowCount, LiveDigest)
-            SELECT BucketId, COUNT_BIG(*),
+            SELECT BucketId, COUNT_BIG(Bc),
                 LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
-                    CONVERT(VARCHAR(30), COUNT_BIG(*)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+                    CONVERT(VARCHAR(30), COUNT_BIG(Bc)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
                 )), 2))
-            FROM Hashed
+            FROM FastRows
             GROUP BY BucketId;';
     END
     ELSE
     BEGIN
         SET @sql = N'
-            ;WITH Hashed AS (
+            ;WITH FastRows AS (
                 SELECT
-                    CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) AS BucketId,
-                    HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
+                    CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
+                    BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
+                    CHECKSUM(' + @fastExpr + N') AS Cs
                 FROM dbo.' + QUOTENAME(@cleanTable) + N' src
                 WHERE src.th_akdk = @ta
             )
             INSERT #LiveBuckets(BucketId, LiveRowCount, LiveDigest)
-            SELECT BucketId, COUNT_BIG(*),
+            SELECT BucketId, COUNT_BIG(Bc),
                 LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
-                    CONVERT(VARCHAR(30), COUNT_BIG(*)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), '':'',
-                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+                    CONVERT(VARCHAR(30), COUNT_BIG(Bc)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
                 )), 2))
-            FROM Hashed
+            FROM FastRows
             GROUP BY BucketId;';
     END;
 
@@ -1731,7 +1725,7 @@ BEGIN
                     (SELECT ' + @prevExpr + N' FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
                 FROM PeriodNims pn
                 JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
-                JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc)
+                JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
             )
             INSERT #LiveRows(Nim1, RowKey, RowHash, PreviewJson)
             SELECT
@@ -1751,7 +1745,7 @@ BEGIN
                     LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N'), 2)) AS RowHash,
                     (SELECT ' + @prevExpr + N' FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
                 FROM dbo.' + QUOTENAME(@cleanTable) + N' src
-                JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc)
+                JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
                 WHERE src.th_akdk = @ta
             )
             INSERT #LiveRows(Nim1, RowKey, RowHash, PreviewJson)
@@ -1831,7 +1825,8 @@ BEGIN
         TotalDiffRows = TotalDiffRows + @batchDiffs
     WHERE VerificationId = @VerificationId;
 
-    SELECT @batchDiffs AS DiffRows, @missing AS MissingInBackup, @extra AS ExtraInBackup, @modified AS ContentMismatch;
+    DECLARE @storedTotalDiffs INT = (SELECT COUNT(*) FROM dbo.BackupContentVerificationDiff WHERE VerificationId = @VerificationId);
+    SELECT @batchDiffs AS DiffRows, @missing AS MissingInBackup, @extra AS ExtraInBackup, @modified AS ContentMismatch, @storedTotalDiffs AS StoredTotalDiffs;
 END;
 GO
 

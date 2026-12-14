@@ -566,7 +566,7 @@ $fastAgg;
  } finally { $rd.Close() }
  return $null
 }
-function Get-BackupBucketDigests([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [string]$CanonicalExpr, [int]$BucketCount) {
+function Get-BackupBucketDigests([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [string]$FastChecksumExpr, [int]$BucketCount) {
  $backupTable = $TableName + '_backup'
  if ($TableName -eq 'tbio01') {
   $sql = @"
@@ -575,51 +575,45 @@ function Get-BackupBucketDigests([System.Data.SqlClient.SqlConnection]$Cn, [stri
  UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
  UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta
 ),
-Hashed AS (
+FastRows AS (
  SELECT
-  CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES('SHA2_256', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) AS BucketId,
-  HASHBYTES('SHA2_256', $CanonicalExpr) AS H
+  CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
+  BINARY_CHECKSUM($FastChecksumExpr) AS Bc,
+  CHECKSUM($FastChecksumExpr) AS Cs
  FROM PeriodNims pn
  JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
 )
-SELECT BucketId, COUNT_BIG(*) AS RowCnt,
+SELECT BucketId, COUNT_BIG(Bc) AS RowCnt,
  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
-  CONVERT(VARCHAR(30), COUNT_BIG(*)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+  CONVERT(VARCHAR(30), COUNT_BIG(Bc)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
  )), 2)) AS DigestHash
-FROM Hashed
+FROM FastRows
 GROUP BY BucketId
 ORDER BY BucketId;
 "@
  } else {
   $sql = @"
-;WITH Hashed AS (
+;WITH FastRows AS (
  SELECT
-  CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES('SHA2_256', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) AS BucketId,
-  HASHBYTES('SHA2_256', $CanonicalExpr) AS H
+  CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
+  BINARY_CHECKSUM($FastChecksumExpr) AS Bc,
+  CHECKSUM($FastChecksumExpr) AS Cs
  FROM dbo.[$backupTable] src
  WHERE src.th_akdk = @ta
 )
-SELECT BucketId, COUNT_BIG(*) AS RowCnt,
+SELECT BucketId, COUNT_BIG(Bc) AS RowCnt,
  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
-  CONVERT(VARCHAR(30), COUNT_BIG(*)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), ':',
-  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+  CONVERT(VARCHAR(30), COUNT_BIG(Bc)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
  )), 2)) AS DigestHash
-FROM Hashed
+FROM FastRows
 GROUP BY BucketId
 ORDER BY BucketId;
 "@
@@ -644,7 +638,7 @@ ORDER BY BucketId;
  } finally { $rd.Close() }
  return ,$buckets.ToArray()
 }
-function Get-BackupBucketRows([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [object]$TableMeta, [int]$BucketId, [int]$BucketCount) {
+function Get-BackupBucketRows([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [object]$TableMeta, [int[]]$BucketIds, [int]$BucketCount) {
  $backupTable = $TableName + '_backup'
  $canonicalExpr = [string]$TableMeta.canonicalExpr
  $keyExpr = [string]$TableMeta.keyExpr
@@ -664,7 +658,7 @@ Scoped AS (
   (SELECT $previewExpr FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
  FROM PeriodNims pn
  JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
- WHERE CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES('SHA2_256', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) = @bid
+ WHERE CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) IN (SELECT CONVERT(INT, [value]) FROM OPENJSON(@bidsJson))
 )
 SELECT
  Nim1,
@@ -684,7 +678,7 @@ ORDER BY Nim1, RowKey;
   (SELECT $previewExpr FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
  FROM dbo.[$backupTable] src
  WHERE src.th_akdk = @ta
-   AND CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES('SHA2_256', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) = @bid
+   AND CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) IN (SELECT CONVERT(INT, [value]) FROM OPENJSON(@bidsJson))
 )
 SELECT
  Nim1,
@@ -695,6 +689,7 @@ FROM Scoped
 ORDER BY Nim1, RowKey;
 "@
  }
+ $bidsJson = '[' + (($BucketIds | ForEach-Object { [int]$_ }) -join ',') + ']'
  $cmd = $Cn.CreateCommand()
  $cmd.CommandTimeout = 900
  $cmd.CommandText = $sql
@@ -702,8 +697,8 @@ ORDER BY Nim1, RowKey;
  $cmd.Parameters['@ta'].Value = $ThAkdk
  [void]$cmd.Parameters.Add('@bc', [System.Data.SqlDbType]::Int)
  $cmd.Parameters['@bc'].Value = $BucketCount
- [void]$cmd.Parameters.Add('@bid', [System.Data.SqlDbType]::Int)
- $cmd.Parameters['@bid'].Value = $BucketId
+ [void]$cmd.Parameters.Add('@bidsJson', [System.Data.SqlDbType]::NVarChar, -1)
+ $cmd.Parameters['@bidsJson'].Value = $bidsJson
  $rows = [Collections.Generic.List[object]]::new()
  $rd = $cmd.ExecuteReader()
  try {
@@ -765,6 +760,8 @@ function Process-ContentVerificationJobs($database) {
   $totalSteps = [Math]::Max(1, $totalPeriods * $stepsPerPeriod)
   $stepIndex = 0
   $periodIndex = 0
+  $diffCapReached = $false
+  $bucketBatchSize = 8
   foreach ($ta in $periods) {
    $periodIndex++
    $periodDigests = [Collections.Generic.List[object]]::new()
@@ -787,6 +784,7 @@ function Process-ContentVerificationJobs($database) {
    $mismatchedTotal = $mismatchedItems.Count
    $mismatchedIdx = 0
    foreach ($m in $mismatchedItems) {
+    if ($diffCapReached) { break }
     $mismatchedIdx++
     $mTa = [string]$m.thAkdk
     $tbl = [string]$m.tableName
@@ -794,12 +792,20 @@ function Process-ContentVerificationJobs($database) {
     if ($null -eq $tMeta) { continue }
     $tblLabel = if ($tableLabels.ContainsKey($tbl)) { $tableLabels[$tbl] } else { $tbl }
     Update-VerificationProgress $vId ("[$pctCompare%] Mencari rincian perbedaan TA $mTa - $tblLabel ($mismatchedIdx/$mismatchedTotal)...") $database.Ready
-    $buckets = Get-BackupBucketDigests $cn $mTa $tbl ([string]$tMeta.canonicalExpr) $bucketCount
+    $fastColExpr = if (-not [string]::IsNullOrWhiteSpace([string]$tMeta.fastChecksumExpr)) { [string]$tMeta.fastChecksumExpr } else { [string]$tMeta.canonicalExpr }
+    $buckets = Get-BackupBucketDigests $cn $mTa $tbl $fastColExpr $bucketCount
     $l2Result = Invoke-AgentApi 'verifybuckets' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $mTa; tableName = $tbl; buckets = @($buckets) } 900
-    foreach ($mb in @($l2Result.mismatchedBuckets)) {
-     $bid = [int]$mb.bucketId
-     $rows = Get-BackupBucketRows $cn $mTa $tbl $tMeta $bid $bucketCount
-     [void](Invoke-AgentApi 'verifyrows' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $mTa; tableName = $tbl; bucketIds = @($bid); rows = @($rows) } 900)
+    $mismatchedBuckets = @($l2Result.mismatchedBuckets | ForEach-Object { [int]$_.bucketId })
+    for ($bStart = 0; $bStart -lt $mismatchedBuckets.Count; $bStart += $bucketBatchSize) {
+     $bEnd = [Math]::Min($mismatchedBuckets.Count - 1, $bStart + $bucketBatchSize - 1)
+     $batchIds = [int[]]@($mismatchedBuckets[$bStart..$bEnd])
+     $rows = Get-BackupBucketRows $cn $mTa $tbl $tMeta $batchIds $bucketCount
+     $r3Result = Invoke-AgentApi 'verifyrows' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $mTa; tableName = $tbl; bucketIds = @($batchIds); rows = @($rows) } 900
+     if ($r3Result.diffCapReached -or ([int]$r3Result.storedTotalDiffs -ge 500)) {
+      $diffCapReached = $true
+      Write-AgentLog ("Verifikasi isi job $vId mencapai batas 500 rincian perbedaan; melanjutkan periode berikutnya.")
+      break
+     }
     }
    }
   }

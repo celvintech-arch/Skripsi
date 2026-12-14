@@ -857,11 +857,12 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
    cmd.Parameters.Add("@TableName",SqlDbType.VarChar,30).Value=tableName
    cmd.Parameters.Add("@BucketIdsJson",SqlDbType.NVarChar,-1).Value=CreateJsonSerializer().Serialize(body("bucketIds"))
    cmd.Parameters.Add("@BackupRowsJson",SqlDbType.NVarChar,-1).Value=CreateJsonSerializer().Serialize(body("rows"))
-   Using rd=cmd.ExecuteReader()
-    If rd.Read() Then
-     Return New With {.ok=True,.diffRows=Convert.ToInt32(rd("DiffRows")),.missingInBackup=Convert.ToInt32(rd("MissingInBackup")),.extraInBackup=Convert.ToInt32(rd("ExtraInBackup")),.contentMismatch=Convert.ToInt32(rd("ContentMismatch"))}
-    End If
-   End Using
+    Using rd=cmd.ExecuteReader()
+     If rd.Read() Then
+      Dim storedTotal As Integer=DbIntOptional(rd,"StoredTotalDiffs")
+      Return New With {.ok=True,.diffRows=Convert.ToInt32(rd("DiffRows")),.missingInBackup=Convert.ToInt32(rd("MissingInBackup")),.extraInBackup=Convert.ToInt32(rd("ExtraInBackup")),.contentMismatch=Convert.ToInt32(rd("ContentMismatch")),.storedTotalDiffs=storedTotal,.diffCapReached=(storedTotal>=500)}
+     End If
+    End Using
   End Using
   Throw New HttpException(500,"Perbandingan baris bucket tidak menghasilkan status.")
  End Function
