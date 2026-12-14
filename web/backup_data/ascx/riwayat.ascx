@@ -39,6 +39,7 @@ Menyajikan:
     Protected ActiveJobCount As Integer = 0
     Protected MismatchPeriodsCount As Integer = 0
     Protected ContentVerifyActive As Boolean = False
+    Protected LatestVerifyAgeSeconds As Integer = 0
     Protected LatestVerifyJob As DataRow = Nothing
     Protected SelectedInspectTa As String = ""
     Protected InspectTableSummary As DataTable = Nothing
@@ -49,6 +50,11 @@ Menyajikan:
         Response.Cache.SetCacheability(HttpCacheability.NoCache)
         Response.Cache.SetNoStore()
         Response.Cache.SetExpires(DateTime.UtcNow.AddYears(-1))
+
+        If Request.QueryString("ajax_verify_status") = "1" Then
+            WriteContentVerificationStatusJson()
+            Exit Sub
+        End If
 
         ' Selalu muat antrean aktif dan inventaris agar badge tab selalu akurat
         LoadActiveJobs()
@@ -544,10 +550,15 @@ Menyajikan:
             End If
         Next
 
+        ExpireStaleContentVerificationJobs()
         LatestVerifyJob = GetLatestContentVerificationJob()
         ContentVerifyActive = False
+        LatestVerifyAgeSeconds = 0
         If LatestVerifyJob IsNot Nothing Then
             Dim jStatus As String = Convert.ToString(LatestVerifyJob("Status")).Trim().ToUpperInvariant()
+            If Not IsDBNull(LatestVerifyJob("CreatedAt")) Then
+                LatestVerifyAgeSeconds = Math.Max(0, CInt((DateTime.Now - CDate(LatestVerifyJob("CreatedAt"))).TotalSeconds))
+            End If
             If jStatus = "WAITING" OrElse jStatus = "CLAIMED" OrElse jStatus = "PROCESSING" Then
                 ContentVerifyActive = True
             End If
@@ -561,6 +572,103 @@ Menyajikan:
         End If
         gvPeriodInventory.DataSource = data
         gvPeriodInventory.DataBind()
+    End Sub
+
+    Private Sub ExpireStaleContentVerificationJobs()
+        Try
+            Using cn As New SqlConnection(connstringLive)
+                Using cmd As New SqlCommand("dbo.sp_ExpireStaleContentVerification", cn)
+                    cmd.CommandType = CommandType.StoredProcedure
+                    cn.Open()
+                    cmd.ExecuteNonQuery()
+                End Using
+            End Using
+        Catch
+        End Try
+    End Sub
+
+    Private Sub WriteContentVerificationStatusJson()
+        ExpireStaleContentVerificationJobs()
+        Dim job = GetLatestContentVerificationJob()
+        Dim inv = GetInventorySummary()
+        Dim mismatchCount As Integer = 0
+        For Each row As DataRow In inv.Rows
+            Dim vStatus As String = If(IsDBNull(row("VerificationStatus")), "UNVERIFIED", row("VerificationStatus").ToString().Trim().ToUpperInvariant())
+            Dim cStatus As String = If(inv.Columns.Contains("ContentStatus") AndAlso Not IsDBNull(row("ContentStatus")), row("ContentStatus").ToString().Trim().ToUpperInvariant(), "UNVERIFIED")
+            If vStatus = "MISMATCH" OrElse cStatus = "CONTENT_MISMATCH" Then
+                mismatchCount += 1
+            End If
+        Next
+
+        Dim payload As New System.Collections.Generic.Dictionary(Of String, Object)()
+        If job Is Nothing Then
+            payload("active") = False
+            payload("verificationId") = ""
+            payload("status") = ""
+            payload("targetThAkdk") = ""
+            payload("progressMessage") = ""
+            payload("errorMessage") = ""
+            payload("matchedTables") = 0
+            payload("mismatchedTables") = 0
+            payload("totalDiffRows") = 0
+            payload("completedAt") = ""
+            payload("createdAt") = ""
+            payload("ageSeconds") = 0
+            payload("isStale") = False
+            payload("mismatchPeriodsCount") = mismatchCount
+        Else
+            Dim jStatus As String = Convert.ToString(job("Status")).Trim().ToUpperInvariant()
+            Dim isActive As Boolean = (jStatus = "WAITING" OrElse jStatus = "CLAIMED" OrElse jStatus = "PROCESSING")
+            Dim ageSec As Integer = If(IsDBNull(job("CreatedAt")), 0, Math.Max(0, CInt((DateTime.Now - CDate(job("CreatedAt"))).TotalSeconds)))
+            Dim rawTa As String = If(IsDBNull(job("TargetThAkdk")), "", Convert.ToString(job("TargetThAkdk")).Trim())
+            payload("active") = isActive
+            payload("verificationId") = Convert.ToString(job("VerificationId"))
+            payload("status") = jStatus
+            payload("targetThAkdk") = rawTa
+            payload("progressMessage") = If(IsDBNull(job("ProgressMessage")), "", Convert.ToString(job("ProgressMessage")))
+            payload("errorMessage") = If(IsDBNull(job("ErrorMessage")), "", Convert.ToString(job("ErrorMessage")))
+            payload("matchedTables") = Convert.ToInt32(job("MatchedTables"))
+            payload("mismatchedTables") = Convert.ToInt32(job("MismatchedTables"))
+            payload("totalDiffRows") = Convert.ToInt32(job("TotalDiffRows"))
+            payload("completedAt") = If(IsDBNull(job("CompletedAt")), "", CDate(job("CompletedAt")).ToString("dd MMM yyyy HH:mm"))
+            payload("createdAt") = If(IsDBNull(job("CreatedAt")), "", CDate(job("CreatedAt")).ToString("dd MMM yyyy HH:mm"))
+            payload("ageSeconds") = ageSec
+            payload("isStale") = (jStatus = "WAITING" AndAlso ageSec >= 45)
+            payload("mismatchPeriodsCount") = mismatchCount
+        End If
+
+        Dim json = New System.Web.Script.Serialization.JavaScriptSerializer().Serialize(payload)
+        Response.Clear()
+        Response.ContentType = "application/json; charset=utf-8"
+        Response.Write(json)
+        Response.Flush()
+        Response.End()
+    End Sub
+
+    Protected Sub btnCancelVerification_Click(sender As Object, e As EventArgs)
+        RequireBackupStaff()
+        CurrentSection = "reconciliation"
+        Try
+            Using cn As New SqlConnection(connstringLive)
+                Using cmd As New SqlCommand("dbo.sp_CancelContentVerification", cn)
+                    cmd.CommandType = CommandType.StoredProcedure
+                    cmd.Parameters.Add("@VerificationId", SqlDbType.UniqueIdentifier).Value = DBNull.Value
+                    cmd.Parameters.Add("@CancelledBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
+                    cn.Open()
+                    cmd.ExecuteNonQuery()
+                End Using
+            End Using
+            LoadInventorySummary()
+            litHistoryMessage.Text = "<div class='alert alert-warning alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-ban'></i> <strong>Verifikasi Isi Dibatalkan.</strong> Antrean verifikasi SHA-256 yang tertunda/berjalan telah dibatalkan.</div>"
+        Catch ex As Exception
+            litHistoryMessage.Text = "<div class='alert alert-danger alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><strong>Gagal membatalkan verifikasi:</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
+        End Try
+    End Sub
+
+    Protected Sub btnRefreshReconciliation_Click(sender As Object, e As EventArgs)
+        RequireBackupStaff()
+        CurrentSection = "reconciliation"
+        LoadInventorySummary()
     End Sub
 
     Protected Sub gvPeriodInventory_PageIndexChanging(sender As Object, e As GridViewPageEventArgs)
@@ -958,29 +1066,40 @@ Menyajikan:
                     Dim jMatched As Integer = Convert.ToInt32(LatestVerifyJob("MatchedTables"))
                     Dim jMismatched As Integer = Convert.ToInt32(LatestVerifyJob("MismatchedTables"))
                     Dim jDiffRows As Integer = Convert.ToInt32(LatestVerifyJob("TotalDiffRows"))
-                    Dim boxCss As String = If(jStat = "FAILED" OrElse jMismatched > 0, "background:#fef2f2;border-bottom:1px solid #fecaca;color:#991b1b;", If(ContentVerifyActive, "background:#eff6ff;border-bottom:1px solid #bfdbfe;color:#1e40af;", "background:#f0fdf4;border-bottom:1px solid #bbf7d0;color:#166534;"))
+                    Dim bannerModClass As String = If(jStat = "FAILED" OrElse jMismatched > 0, "verify-banner-failed", If(ContentVerifyActive, "verify-banner-active", "verify-banner-success"))
                 %>
-                <div id="panelVerifyStatusBanner" style="padding: 10px 18px; font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; <%= boxCss %>">
-                    <div>
+                <div id="panelVerifyStatusBanner" class="verify-banner <%= bannerModClass %>">
+                    <div id="verifyBannerText" class="verify-banner-text">
                         <% If ContentVerifyActive Then %>
-                            <i class="fa fa-spinner fa-spin"></i>
+                            <i class="fa fa-spinner fa-spin" aria-hidden="true"></i>
                             <strong>Verifikasi Isi Berjalan (<%= Server.HtmlEncode(jTa) %>):</strong>
                             <%= Server.HtmlEncode(If(String.IsNullOrWhiteSpace(jMsg), jStat, jMsg)) %>
+                            <% If jStat = "WAITING" AndAlso LatestVerifyAgeSeconds >= 45 Then %>
+                                <span class="verify-banner-stale"><i class="fa fa-exclamation-circle" aria-hidden="true"></i> Agent belum mengambil antrean ini (&gt; 45 detik). Pastikan <code>BackupAgent</code> pada PC backup sedang menyala &amp; terbaru, atau klik Batalkan.</span>
+                            <% End If %>
                         <% ElseIf jStat = "FAILED" Then %>
-                            <i class="fa fa-times-circle"></i>
+                            <i class="fa fa-times-circle" aria-hidden="true"></i>
                             <strong>Verifikasi Isi Gagal (<%= Server.HtmlEncode(jTa) %>):</strong>
                             <%= Server.HtmlEncode(jErr) %>
                         <% Else %>
-                            <i class="fa <%= If(jMismatched > 0, "fa-exclamation-triangle", "fa-shield") %>"></i>
+                            <i class="fa <%= If(jMismatched > 0, "fa-exclamation-triangle", "fa-shield") %>" aria-hidden="true"></i>
                             <strong>Verifikasi Isi Terakhir (<%= Server.HtmlEncode(jTa) %>):</strong>
                             <%= jMatched %> tabel cocok, <%= jMismatched %> tabel selisih (<%= jDiffRows.ToString("N0") %> baris berbeda).
                             <% If Not IsDBNull(LatestVerifyJob("CompletedAt")) Then %>
-                                <span style="opacity: 0.85;">&bull; Selesai: <%= CDate(LatestVerifyJob("CompletedAt")).ToString("dd MMM yyyy HH:mm") %></span>
+                                <span class="verify-banner-meta">&bull; Selesai: <%= CDate(LatestVerifyJob("CompletedAt")).ToString("dd MMM yyyy HH:mm") %></span>
                             <% End If %>
                         <% End If %>
                     </div>
+                    <% If ContentVerifyActive Then %>
+                    <div id="verifyBannerActions" class="verify-banner-actions">
+                        <asp:LinkButton ID="btnCancelVerification" runat="server" CssClass="btn btn-xs btn-danger" CausesValidation="false" OnClick="btnCancelVerification_Click" OnClientClick="return backupConfirm(this, 'Batalkan proses verifikasi isi yang sedang berjalan atau menunggu?', {title:'Konfirmasi Pembatalan',confirmText:'Ya, Batalkan',confirmColor:'#dc2626',icon:'warning'});" ToolTip="Batalkan antrean verifikasi isi yang sedang menunggu atau berjalan">
+                            <i class="fa fa-ban" aria-hidden="true"></i> Batalkan
+                        </asp:LinkButton>
+                    </div>
+                    <% End If %>
                 </div>
             <% End If %>
+            <asp:Button ID="btnRefreshReconciliation" runat="server" Text="Segarkan" CssClass="backup-hidden-postback" CausesValidation="false" UseSubmitBehavior="false" OnClick="btnRefreshReconciliation_Click" />
             <div class="table-responsive">
                 <asp:GridView ID="gvPeriodInventory" runat="server" AutoGenerateColumns="false" CssClass="table table-striped table-hover history-table" GridLines="None" EmptyDataText="Data inventaris per periode belum tersedia."
                     AllowPaging="true" PageSize="10"
@@ -1248,10 +1367,110 @@ function confirmRestorePeriod(button) {
     }
 
     var verifyActive = <%= If(ContentVerifyActive, "true", "false") %>;
+    var verifyPollInterval = 3500;
+    var isVerifyPolling = false;
+
+    function renderVerifyBanner(data) {
+        var banner = document.getElementById("panelVerifyStatusBanner");
+        var textWrap = document.getElementById("verifyBannerText");
+        var actionsWrap = document.getElementById("verifyBannerActions");
+        if (!banner || !textWrap) return;
+
+        var taLabel = data.targetThAkdk ? ("TA " + data.targetThAkdk) : "Semua Periode";
+        var modClass = (data.status === "FAILED" || (data.mismatchedTables || 0) > 0)
+            ? "verify-banner-failed"
+            : (data.active ? "verify-banner-active" : "verify-banner-success");
+        banner.className = "verify-banner " + modClass;
+
+        while (textWrap.firstChild) {
+            textWrap.removeChild(textWrap.firstChild);
+        }
+
+        var iconEl = document.createElement("i");
+        iconEl.setAttribute("aria-hidden", "true");
+        var titleEl = document.createElement("strong");
+
+        if (data.active) {
+            iconEl.className = "fa fa-spinner fa-spin";
+            titleEl.textContent = " Verifikasi Isi Berjalan (" + taLabel + "): ";
+            textWrap.appendChild(iconEl);
+            textWrap.appendChild(titleEl);
+            textWrap.appendChild(document.createTextNode(data.progressMessage || data.status || "Menunggu agent..."));
+
+            if (data.status === "WAITING" && (data.ageSeconds || 0) >= 45) {
+                var staleEl = document.createElement("span");
+                staleEl.className = "verify-banner-stale";
+                var warnIcon = document.createElement("i");
+                warnIcon.className = "fa fa-exclamation-circle";
+                warnIcon.setAttribute("aria-hidden", "true");
+                staleEl.appendChild(warnIcon);
+                staleEl.appendChild(document.createTextNode(" Agent belum mengambil antrean ini (> 45 detik). Pastikan BackupAgent pada PC backup sedang menyala & terbaru, atau klik Batalkan."));
+                textWrap.appendChild(staleEl);
+            }
+        } else {
+            if (actionsWrap) {
+                actionsWrap.classList.add("backup-hidden-postback");
+            }
+            if (data.status === "FAILED") {
+                iconEl.className = "fa fa-times-circle";
+                titleEl.textContent = " Verifikasi Isi Gagal (" + taLabel + "): ";
+                textWrap.appendChild(iconEl);
+                textWrap.appendChild(titleEl);
+                textWrap.appendChild(document.createTextNode(data.errorMessage || "Verifikasi dihentikan."));
+            } else {
+                iconEl.className = (data.mismatchedTables || 0) > 0 ? "fa fa-exclamation-triangle" : "fa fa-shield";
+                titleEl.textContent = " Verifikasi Isi Terakhir (" + taLabel + "): ";
+                textWrap.appendChild(iconEl);
+                textWrap.appendChild(titleEl);
+                textWrap.appendChild(document.createTextNode((data.matchedTables || 0) + " tabel cocok, " + (data.mismatchedTables || 0) + " tabel selisih (" + Number(data.totalDiffRows || 0).toLocaleString() + " baris berbeda). "));
+                if (data.completedAt) {
+                    var metaEl = document.createElement("span");
+                    metaEl.className = "verify-banner-meta";
+                    metaEl.textContent = "\u2022 Selesai: " + data.completedAt;
+                    textWrap.appendChild(metaEl);
+                }
+            }
+        }
+    }
+
+    function pollContentVerification() {
+        if (isVerifyPolling || !verifyActive || currentSection !== "reconciliation") return;
+        isVerifyPolling = true;
+
+        var statusUrl = "<%= GetTabUrl("riwayat", "reconciliation", "ajax_verify_status=1") %>&t=" + Date.now();
+        fetch(statusUrl, { credentials: "same-origin", cache: "no-store" })
+            .then(function (res) {
+                if (!res.ok) throw new Error("HTTP " + res.status);
+                return res.json();
+            })
+            .then(function (data) {
+                isVerifyPolling = false;
+                renderVerifyBanner(data);
+
+                if (data && data.active) {
+                    setTimeout(pollContentVerification, verifyPollInterval);
+                } else {
+                    verifyActive = false;
+                    var modalEl = document.getElementById("modalContentDiffDetails");
+                    var modalOpen = document.body.classList.contains("modal-open") || (modalEl && (modalEl.classList.contains("in") || modalEl.classList.contains("show")));
+                    if (!modalOpen) {
+                        var refreshBtn = document.getElementById("<%= btnRefreshReconciliation.ClientID %>");
+                        if (refreshBtn) {
+                            setTimeout(function () { refreshBtn.click(); }, 500);
+                        }
+                    }
+                }
+            })
+            .catch(function () {
+                isVerifyPolling = false;
+                if (verifyActive && currentSection === "reconciliation") {
+                    setTimeout(pollContentVerification, 5000);
+                }
+            });
+    }
+
     if (currentSection === "reconciliation" && verifyActive) {
-        setTimeout(function () {
-            window.location.replace("<%= GetTabUrl("riwayat", "reconciliation") %>");
-        }, 3500);
+        setTimeout(pollContentVerification, verifyPollInterval);
     }
 })();
 </script>

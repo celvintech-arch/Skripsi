@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param([Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$ConfigPath)
+param([Parameter(Mandatory=$true)][Alias('ConfigFile')][ValidateNotNullOrEmpty()][string]$ConfigPath)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Data
 $config = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
@@ -23,9 +23,11 @@ if($apiUri.Scheme -ne 'http' -and $apiUri.Scheme -ne 'https'){throw 'ApiBaseUrl 
 $allowHttp=if($null -eq $config.AllowHttp){$false}else{[Convert]::ToBoolean($config.AllowHttp)}
 if($apiUri.Scheme -eq 'http' -and -not $allowHttp){throw 'ApiBaseUrl HTTP hanya diizinkan jika AllowHttp=true. Production wajib menggunakan HTTPS.'}
 $script:ApiBaseUrl=$apiUri.AbsoluteUri.TrimEnd('/')
-function Invoke-AgentApi([string]$Action,[hashtable]$Body) {
+function Invoke-AgentApi([string]$Action,[hashtable]$Body,[int]$TimeoutSec=120) {
  $headers=@{'X-Backup-Agent-Key'=$script:ApiKey}
- try{return Invoke-RestMethod -Method Post -Uri ($script:ApiBaseUrl + '/agent.aspx?action=' + $Action) -Headers $headers -ContentType 'application/json' -Body ($Body | ConvertTo-Json -Compress -Depth 8)}
+ $jsonBody=($Body | ConvertTo-Json -Compress -Depth 12)
+ $utf8Bytes=[Text.Encoding]::UTF8.GetBytes($jsonBody)
+ try{return Invoke-RestMethod -Method Post -Uri ($script:ApiBaseUrl + '/agent.aspx?action=' + $Action) -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $utf8Bytes -TimeoutSec $TimeoutSec}
  catch{
   $message=$_.Exception.Message;$response=$_.Exception.Response
   if($null -ne $response){try{$encoded=[string]$response.Headers["X-Backup-Error"];if(-not [string]::IsNullOrWhiteSpace($encoded)){$message=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))};$stream=$response.GetResponseStream();if($null -ne $stream){$reader=[IO.StreamReader]::new($stream);$detail=$reader.ReadToEnd();$reader.Dispose();if(-not [string]::IsNullOrWhiteSpace($detail)){$message+=" | "+$detail}}}catch{}}
@@ -473,6 +475,322 @@ function Process-BackupJobs($schema,$database) {
   throw $reason
  }
 }
+function Get-BackupPeriodsList([System.Data.SqlClient.SqlConnection]$Cn, [string]$SingleTa) {
+ if (-not [string]::IsNullOrWhiteSpace($SingleTa)) {
+  return @($SingleTa.Trim())
+ }
+ $sql = @"
+SELECT DISTINCT ThAkdk FROM (
+ SELECT LTRIM(RTRIM(th_akdk)) AS ThAkdk FROM dbo.treg_backup WHERE OBJECT_ID('dbo.treg_backup','U') IS NOT NULL
+ UNION
+ SELECT LTRIM(RTRIM(th_akdk)) AS ThAkdk FROM dbo.tkrs06_backup WHERE OBJECT_ID('dbo.tkrs06_backup','U') IS NOT NULL
+ UNION
+ SELECT LTRIM(RTRIM(th_akdk)) AS ThAkdk FROM dbo.t_absensi14_backup WHERE OBJECT_ID('dbo.t_absensi14_backup','U') IS NOT NULL
+) x
+WHERE ThAkdk LIKE '[0-9][0-9][0-9][0-9][0-9]'
+ORDER BY ThAkdk DESC;
+"@
+ $list = [Collections.Generic.List[string]]::new()
+ $cmd = $Cn.CreateCommand()
+ $cmd.CommandTimeout = 300
+ $cmd.CommandText = $sql
+ $rd = $cmd.ExecuteReader()
+ try {
+  while ($rd.Read()) { [void]$list.Add([string]$rd['ThAkdk']) }
+ } finally { $rd.Close() }
+ return ,$list.ToArray()
+}
+function Get-BackupPeriodDigest([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [string]$CanonicalExpr) {
+ $backupTable = $TableName + '_backup'
+ $chk = $Cn.CreateCommand()
+ $chk.CommandText = "SELECT CASE WHEN OBJECT_ID(@tbl,'U') IS NULL THEN 0 ELSE 1 END"
+ [void]$chk.Parameters.Add('@tbl', [System.Data.SqlDbType]::NVarChar, 128)
+ $chk.Parameters['@tbl'].Value = "dbo.$backupTable"
+ $exists = [int]$chk.ExecuteScalar()
+ if ($exists -eq 0) {
+  return [pscustomobject]@{ thAkdk = $ThAkdk; tableName = $TableName; rowCount = 0L; digestHash = '6e3b17623e73f7bc24b5d1ee9304f478d56ef32e59f9688df74eb778ca65f97e' }
+ }
+ $hashAgg = @"
+SELECT
+ COUNT_BIG(H) AS RowCnt,
+ LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+  CONVERT(VARCHAR(30), COUNT_BIG(H)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+ )), 2)) AS DigestHash
+FROM Hashed
+"@
+ if ($TableName -eq 'tbio01') {
+  $sql = @"
+;WITH PeriodNims AS (
+ SELECT DISTINCT nim1 FROM dbo.treg_backup WHERE th_akdk = @ta
+ UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
+ UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta
+),
+Hashed AS (
+ SELECT HASHBYTES('SHA2_256', $CanonicalExpr) AS H
+ FROM PeriodNims pn
+ JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
+)
+$hashAgg;
+"@
+ } else {
+  $sql = @"
+;WITH Hashed AS (
+ SELECT HASHBYTES('SHA2_256', $CanonicalExpr) AS H
+ FROM dbo.[$backupTable] src
+ WHERE src.th_akdk = @ta
+)
+$hashAgg;
+"@
+ }
+ $cmd = $Cn.CreateCommand()
+ $cmd.CommandTimeout = 300
+ $cmd.CommandText = $sql
+ [void]$cmd.Parameters.Add('@ta', [System.Data.SqlDbType]::Char, 5)
+ $cmd.Parameters['@ta'].Value = $ThAkdk
+ $rd = $cmd.ExecuteReader()
+ try {
+  if ($rd.Read()) {
+   return [pscustomobject]@{
+    thAkdk     = $ThAkdk
+    tableName  = $TableName
+    rowCount   = [int64]$rd['RowCnt']
+    digestHash = [string]$rd['DigestHash']
+   }
+  }
+ } finally { $rd.Close() }
+ return $null
+}
+function Get-BackupBucketDigests([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [string]$CanonicalExpr, [int]$BucketCount) {
+ $backupTable = $TableName + '_backup'
+ if ($TableName -eq 'tbio01') {
+  $sql = @"
+;WITH PeriodNims AS (
+ SELECT DISTINCT nim1 FROM dbo.treg_backup WHERE th_akdk = @ta
+ UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
+ UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta
+),
+Hashed AS (
+ SELECT
+  CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES('SHA2_256', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) AS BucketId,
+  HASHBYTES('SHA2_256', $CanonicalExpr) AS H
+ FROM PeriodNims pn
+ JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
+)
+SELECT BucketId, COUNT_BIG(*) AS RowCnt,
+ LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+  CONVERT(VARCHAR(30), COUNT_BIG(*)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+ )), 2)) AS DigestHash
+FROM Hashed
+GROUP BY BucketId
+ORDER BY BucketId;
+"@
+ } else {
+  $sql = @"
+;WITH Hashed AS (
+ SELECT
+  CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES('SHA2_256', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) AS BucketId,
+  HASHBYTES('SHA2_256', $CanonicalExpr) AS H
+ FROM dbo.[$backupTable] src
+ WHERE src.th_akdk = @ta
+)
+SELECT BucketId, COUNT_BIG(*) AS RowCnt,
+ LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+  CONVERT(VARCHAR(30), COUNT_BIG(*)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 1, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 5, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 9, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 13, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 17, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 21, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 25, 4))), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, 0x00000000 + SUBSTRING(H, 29, 4))), 0))
+ )), 2)) AS DigestHash
+FROM Hashed
+GROUP BY BucketId
+ORDER BY BucketId;
+"@
+ }
+ $cmd = $Cn.CreateCommand()
+ $cmd.CommandTimeout = 300
+ $cmd.CommandText = $sql
+ [void]$cmd.Parameters.Add('@ta', [System.Data.SqlDbType]::Char, 5)
+ $cmd.Parameters['@ta'].Value = $ThAkdk
+ [void]$cmd.Parameters.Add('@bc', [System.Data.SqlDbType]::Int)
+ $cmd.Parameters['@bc'].Value = $BucketCount
+ $buckets = [Collections.Generic.List[object]]::new()
+ $rd = $cmd.ExecuteReader()
+ try {
+  while ($rd.Read()) {
+   [void]$buckets.Add([pscustomobject]@{
+    bucketId   = [int]$rd['BucketId']
+    rowCount   = [int64]$rd['RowCnt']
+    digestHash = [string]$rd['DigestHash']
+   })
+  }
+ } finally { $rd.Close() }
+ return ,$buckets.ToArray()
+}
+function Get-BackupBucketRows([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [object]$TableMeta, [int]$BucketId, [int]$BucketCount) {
+ $backupTable = $TableName + '_backup'
+ $canonicalExpr = [string]$TableMeta.canonicalExpr
+ $keyExpr = [string]$TableMeta.keyExpr
+ $previewExpr = [string]$TableMeta.previewExpr
+ if ($TableName -eq 'tbio01') {
+  $sql = @"
+;WITH PeriodNims AS (
+ SELECT DISTINCT nim1 FROM dbo.treg_backup WHERE th_akdk = @ta
+ UNION SELECT DISTINCT nim1 FROM dbo.tkrs06_backup WHERE th_akdk = @ta
+ UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14_backup WHERE th_akdk = @ta
+),
+Scoped AS (
+ SELECT
+  LTRIM(RTRIM(src.nim1)) AS Nim1,
+  CONVERT(NVARCHAR(240), $keyExpr) AS BaseKey,
+  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', $canonicalExpr), 2)) AS RowHash,
+  (SELECT $previewExpr FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+ FROM PeriodNims pn
+ JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
+ WHERE CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES('SHA2_256', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) = @bid
+)
+SELECT
+ Nim1,
+ LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N'#' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'' END, 250) AS RowKey,
+ RowHash,
+ PreviewJson
+FROM Scoped
+ORDER BY Nim1, RowKey;
+"@
+ } else {
+  $sql = @"
+;WITH Scoped AS (
+ SELECT
+  LTRIM(RTRIM(src.nim1)) AS Nim1,
+  CONVERT(NVARCHAR(240), $keyExpr) AS BaseKey,
+  LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', $canonicalExpr), 2)) AS RowHash,
+  (SELECT $previewExpr FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
+ FROM dbo.[$backupTable] src
+ WHERE src.th_akdk = @ta
+   AND CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES('SHA2_256', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) = @bid
+)
+SELECT
+ Nim1,
+ LEFT(BaseKey + CASE WHEN COUNT(*) OVER (PARTITION BY BaseKey) > 1 THEN N'#' + CONVERT(NVARCHAR(10), ROW_NUMBER() OVER (PARTITION BY BaseKey ORDER BY RowHash)) ELSE N'' END, 250) AS RowKey,
+ RowHash,
+ PreviewJson
+FROM Scoped
+ORDER BY Nim1, RowKey;
+"@
+ }
+ $cmd = $Cn.CreateCommand()
+ $cmd.CommandTimeout = 300
+ $cmd.CommandText = $sql
+ [void]$cmd.Parameters.Add('@ta', [System.Data.SqlDbType]::Char, 5)
+ $cmd.Parameters['@ta'].Value = $ThAkdk
+ [void]$cmd.Parameters.Add('@bc', [System.Data.SqlDbType]::Int)
+ $cmd.Parameters['@bc'].Value = $BucketCount
+ [void]$cmd.Parameters.Add('@bid', [System.Data.SqlDbType]::Int)
+ $cmd.Parameters['@bid'].Value = $BucketId
+ $rows = [Collections.Generic.List[object]]::new()
+ $rd = $cmd.ExecuteReader()
+ try {
+  while ($rd.Read()) {
+   $previewObj = $null
+   $pj = [string]$rd['PreviewJson']
+   if (-not [string]::IsNullOrWhiteSpace($pj)) {
+    $previewObj = ($pj | ConvertFrom-Json)
+   }
+   [void]$rows.Add([pscustomobject]@{
+    nim1    = [string]$rd['Nim1']
+    rowKey  = [string]$rd['RowKey']
+    rowHash = [string]$rd['RowHash']
+    preview = $previewObj
+   })
+  }
+ } finally { $rd.Close() }
+ return ,$rows.ToArray()
+}
+function Update-VerificationProgress([string]$VerificationId, [string]$ProgressMessage, [bool]$DatabaseReady) {
+ if ([string]::IsNullOrWhiteSpace($VerificationId)) { return }
+ try {
+  [void](Invoke-AgentApi 'verifyprogress' @{ databaseReady = $DatabaseReady; verificationId = $VerificationId; message = $ProgressMessage } 120)
+ } catch {}
+}
+function Process-ContentVerificationJobs($database) {
+ $claim = Invoke-AgentApi 'verifyclaim' @{ databaseReady = $database.Ready; message = 'Memeriksa antrean verifikasi isi SHA-256' } 600
+ if (-not [bool]$claim.hasJob) { return }
+ $vId = [string]$claim.verificationId
+ $bucketCount = if ($claim.bucketCount) { [int]$claim.bucketCount } else { 32 }
+ $targetTa = [string]$claim.targetThAkdk
+ $meta = $claim.meta
+ $tables = @('tbio01', 'treg', 'tkrs06', 't_absensi14')
+ $scopeLabel = if ([string]::IsNullOrWhiteSpace($targetTa)) { 'semua periode' } else { "TA $targetTa" }
+ Write-AgentLog ('Memulai verifikasi isi SHA-256 job ' + $vId + ' (' + $scopeLabel + ')')
+ $cn = [System.Data.SqlClient.SqlConnection]::new((Get-LocalConnectionString))
+ $cn.Open()
+ try {
+  $periods = Get-BackupPeriodsList $cn $targetTa
+  if ($periods.Count -eq 0) {
+   [void](Invoke-AgentApi 'verifycomplete' @{ databaseReady = $database.Ready; verificationId = $vId; success = $true } 600)
+   Write-AgentLog ('Verifikasi isi job ' + $vId + ' selesai: tidak ada periode di database backup.')
+   return
+  }
+  $digests = [Collections.Generic.List[object]]::new()
+  $totalPeriods = $periods.Count
+  $periodIndex = 0
+  foreach ($ta in $periods) {
+   $periodIndex++
+   Update-VerificationProgress $vId ("Menghitung digest SHA-256 database backup TA $ta ($periodIndex/$totalPeriods)...") $database.Ready
+   foreach ($tbl in $tables) {
+    $tMeta = $meta.$tbl
+    if ($null -ne $tMeta) {
+     [void]$digests.Add((Get-BackupPeriodDigest $cn $ta $tbl ([string]$tMeta.canonicalExpr)))
+    }
+   }
+  }
+  Update-VerificationProgress $vId ("Membandingkan digest SHA-256 $totalPeriods periode dengan database aktif...") $database.Ready
+  $l1Result = Invoke-AgentApi 'verifydigests' @{ databaseReady = $database.Ready; verificationId = $vId; digests = @($digests) } 600
+  foreach ($m in @($l1Result.mismatched)) {
+   $ta = [string]$m.thAkdk
+   $tbl = [string]$m.tableName
+   $tMeta = $meta.$tbl
+   if ($null -eq $tMeta) { continue }
+   Update-VerificationProgress $vId ("Memeriksa selisih bucket Merkle TA $ta ($tbl)...") $database.Ready
+   $buckets = Get-BackupBucketDigests $cn $ta $tbl ([string]$tMeta.canonicalExpr) $bucketCount
+   $l2Result = Invoke-AgentApi 'verifybuckets' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $ta; tableName = $tbl; buckets = @($buckets) } 600
+   foreach ($mb in @($l2Result.mismatchedBuckets)) {
+    $bid = [int]$mb.bucketId
+    $rows = Get-BackupBucketRows $cn $ta $tbl $tMeta $bid $bucketCount
+    [void](Invoke-AgentApi 'verifyrows' @{ databaseReady = $database.Ready; verificationId = $vId; thAkdk = $ta; tableName = $tbl; bucketIds = @($bid); rows = @($rows) } 600)
+   }
+  }
+  $done = Invoke-AgentApi 'verifycomplete' @{ databaseReady = $database.Ready; verificationId = $vId; success = $true } 600
+  Write-AgentLog ('Verifikasi isi job ' + $vId + ' selesai: ' + [string]$done.status + ' | ' + [string]$done.message)
+ } catch {
+  $reason = [string]$_.Exception.Message
+  try {
+   [void](Invoke-AgentApi 'verifycomplete' @{ databaseReady = $database.Ready; verificationId = $vId; success = $false; errorMessage = $reason } 600)
+  } catch {}
+  Write-AgentLog ('Verifikasi isi job ' + $vId + ' gagal: ' + $reason)
+ } finally {
+  $cn.Close()
+ }
+}
 try{
  $database=Test-BackupDatabase
  $schema=$null
@@ -481,9 +799,15 @@ try{
  if($database.Ready){
   if((Get-Date).Minute % 5 -eq 0){[void](Invoke-AgentApi 'inventory' @{databaseReady=$database.Ready;message='Memperbarui inventaris lokal';periods=(Get-PeriodInventory)})}
   Process-BackupJobs $schema $database
+  try{Process-ContentVerificationJobs $database}catch{Write-AgentLog ('Peringatan: pemeriksaan verifikasi isi belum tersedia: '+$_.Exception.Message)}
   $loopDeadline = (Get-Date).AddSeconds(48)
+  $loopTick = 0
   do {
+   $loopTick++
    try{Process-BackupLookups}catch{Write-AgentLog ('Peringatan: lookup backup belum tersedia: '+$_.Exception.Message);break}
+   if($loopTick % 4 -eq 0){
+    try{Process-ContentVerificationJobs $database}catch{Write-AgentLog ('Peringatan: verifikasi isi gagal: '+$_.Exception.Message)}
+   }
    if((Get-Date) -ge $loopDeadline){break}
    Start-Sleep -Milliseconds 1500
   } while((Get-Date) -lt $loopDeadline)

@@ -54,7 +54,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
             If context.Request.ContentLength > 104857600 Then WriteJson(context, 413, New With {.ok = False, .message = "Payload melebihi batas 100 MB."}) : Return
             
             Dim action = If(context.Request.QueryString("action"), "").Trim().ToLowerInvariant()
-            If Array.IndexOf(New String() {"heartbeat", "schema", "claim", "backupbatch", "backupconfirm", "backupmetrics", "restorepush", "restorecomplete", "exportconfirm", "inventory", "jobprogress", "jobfail", "lookupclaim", "lookupcomplete", "sourcecheck", "verifyclaim", "verifydigests", "verifybuckets", "verifyrows", "verifycomplete"}, action) < 0 Then
+            If Array.IndexOf(New String() {"heartbeat", "schema", "claim", "backupbatch", "backupconfirm", "backupmetrics", "restorepush", "restorecomplete", "exportconfirm", "inventory", "jobprogress", "jobfail", "lookupclaim", "lookupcomplete", "sourcecheck", "verifyclaim", "verifyprogress", "verifydigests", "verifybuckets", "verifyrows", "verifycomplete"}, action) < 0 Then
                 WriteJson(context, 404, New With {.ok = False, .message = "Endpoint tidak tersedia."}) : Return
             End If
             
@@ -95,6 +95,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
      Case "lookupcomplete" : WriteJson(context,200,CompleteLookup(cn,apiKey,GetValue(body,"lookupId"),body))
      Case "sourcecheck" : WriteJson(context,200,CheckSourceNims(cn,apiKey,body))
      Case "verifyclaim" : WriteJson(context,200,ClaimContentVerification(cn,apiKey,body))
+     Case "verifyprogress" : WriteJson(context,200,UpdateContentVerificationProgress(cn,apiKey,body))
      Case "verifydigests" : WriteJson(context,200,ComparePeriodDigests(cn,apiKey,body))
      Case "verifybuckets" : WriteJson(context,200,CompareBucketDigests(cn,apiKey,body))
      Case "verifyrows" : WriteJson(context,200,CompareBucketRows(cn,apiKey,body))
@@ -867,6 +868,24 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
    End Using
   End Using
   Throw New HttpException(500,"Penyelesaian verifikasi isi tidak menghasilkan status.")
+ End Function
+
+ Private Function UpdateContentVerificationProgress(cn As SqlConnection,apiKey As String,body As Dictionary(Of String,Object)) As Object
+  Dim vId As Guid : If Not Guid.TryParse(GetValue(body,"verificationId"),vId) Then Throw New HttpException(400,"VerificationId tidak valid.")
+  Dim progressMsg=GetValue(body,"message")
+  Using cmd As New SqlCommand("dbo.sp_AgentUpdateContentVerificationProgress",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.CommandTimeout=60
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   cmd.Parameters.Add("@VerificationId",SqlDbType.UniqueIdentifier).Value=vId
+   cmd.Parameters.Add("@ProgressMessage",SqlDbType.NVarChar,500).Value=progressMsg
+   Using rd=cmd.ExecuteReader()
+    If rd.Read() Then
+     Return New With {.ok=True,.verificationId=rd("VerificationId").ToString(),.status=DbText(rd,"Status"),.message=DbText(rd,"ProgressMessage")}
+    End If
+   End Using
+  End Using
+  Return New With {.ok=True,.verificationId=vId.ToString()}
  End Function
 
  Private Function DbText(rd As SqlDataReader,name As String) As String

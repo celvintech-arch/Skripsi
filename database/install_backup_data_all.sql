@@ -1182,11 +1182,11 @@ BEGIN
         BEGIN
             SET @sql = N'
                 ;WITH PeriodNims AS (
-                    SELECT DISTINCT p.ThAkdk, r.nim1 FROM @p p JOIN dbo.treg r ON LTRIM(RTRIM(r.th_akdk)) = p.ThAkdk
+                    SELECT DISTINCT p.ThAkdk, r.nim1 FROM @p p JOIN dbo.treg r ON r.th_akdk = p.ThAkdk
                     UNION
-                    SELECT DISTINCT p.ThAkdk, k.nim1 FROM @p p JOIN dbo.tkrs06 k ON LTRIM(RTRIM(k.th_akdk)) = p.ThAkdk
+                    SELECT DISTINCT p.ThAkdk, k.nim1 FROM @p p JOIN dbo.tkrs06 k ON k.th_akdk = p.ThAkdk
                     UNION
-                    SELECT DISTINCT p.ThAkdk, a.nim1 FROM @p p JOIN dbo.t_absensi14 a ON LTRIM(RTRIM(a.th_akdk)) = p.ThAkdk
+                    SELECT DISTINCT p.ThAkdk, a.nim1 FROM @p p JOIN dbo.t_absensi14 a ON a.th_akdk = p.ThAkdk
                 ),
                 Hashed AS (
                     SELECT pn.ThAkdk, HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
@@ -1217,9 +1217,9 @@ BEGIN
         BEGIN
             SET @sql = N'
                 ;WITH Hashed AS (
-                    SELECT LTRIM(RTRIM(src.th_akdk)) AS ThAkdk, HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
+                    SELECT p.ThAkdk, HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
                     FROM dbo.' + QUOTENAME(@curTable) + N' src
-                    JOIN @p p ON p.ThAkdk = LTRIM(RTRIM(src.th_akdk))
+                    JOIN @p p ON p.ThAkdk = src.th_akdk
                 )
                 INSERT #LivePeriodDigests(ThAkdk, TableName, RowCnt, DigestHash)
                 SELECT
@@ -1279,6 +1279,16 @@ BEGIN
         THROW 51304, 'Tahun Akademik target verifikasi tidak valid.', 1;
 
     BEGIN TRAN;
+    /* Tandai antrean WAITING yang tidak diambil agent > 5 menit sebagai FAILED */
+    UPDATE dbo.BackupContentVerificationJob
+    SET Status = 'FAILED',
+        CompletedAt = SYSDATETIME(),
+        LeaseExpiresAt = NULL,
+        ErrorMessage = 'Antrean verifikasi isi tidak diambil oleh agent dalam batas waktu 5 menit. Pastikan layanan BackupAgent sedang berjalan dan terbaru.'
+    WHERE AgentId = @agent
+      AND Status = 'WAITING'
+      AND CreatedAt < DATEADD(MINUTE, -5, SYSDATETIME());
+
     /* Tandai job verifikasi yang lease-nya kedaluwarsa > 10 menit sebagai FAILED */
     UPDATE dbo.BackupContentVerificationJob
     SET Status = 'FAILED',
@@ -1321,6 +1331,11 @@ BEGIN
     IF @agent IS NULL THROW 51104, 'Token agent tidak valid.', 1;
 
     BEGIN TRAN;
+    UPDATE dbo.BackupContentVerificationJob
+    SET Status = 'FAILED', CompletedAt = SYSDATETIME(), LeaseExpiresAt = NULL,
+        ErrorMessage = 'Antrean verifikasi isi tidak diambil oleh agent dalam batas waktu 5 menit.'
+    WHERE AgentId = @agent AND Status = 'WAITING' AND CreatedAt < DATEADD(MINUTE, -5, SYSDATETIME());
+
     UPDATE dbo.BackupContentVerificationJob
     SET Status = 'FAILED', CompletedAt = SYSDATETIME(), LeaseExpiresAt = NULL,
         ErrorMessage = 'Verifikasi isi kedaluwarsa sebelum diselesaikan agent.'
@@ -1513,9 +1528,9 @@ BEGIN
     BEGIN
         SET @sql = N'
             ;WITH PeriodNims AS (
-                SELECT DISTINCT nim1 FROM dbo.treg WHERE LTRIM(RTRIM(th_akdk)) = @ta
-                UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE LTRIM(RTRIM(th_akdk)) = @ta
-                UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE LTRIM(RTRIM(th_akdk)) = @ta
+                SELECT DISTINCT nim1 FROM dbo.treg WHERE th_akdk = @ta
+                UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE th_akdk = @ta
+                UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE th_akdk = @ta
             ),
             Hashed AS (
                 SELECT
@@ -1548,7 +1563,7 @@ BEGIN
                     CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc) AS BucketId,
                     HASHBYTES(''SHA2_256'', ' + @canonicalExpr + N') AS H
                 FROM dbo.' + QUOTENAME(@cleanTable) + N' src
-                WHERE LTRIM(RTRIM(src.th_akdk)) = @ta
+                WHERE src.th_akdk = @ta
             )
             INSERT #LiveBuckets(BucketId, LiveRowCount, LiveDigest)
             SELECT BucketId, COUNT_BIG(*),
@@ -1642,9 +1657,9 @@ BEGIN
     BEGIN
         SET @sql = N'
             ;WITH PeriodNims AS (
-                SELECT DISTINCT nim1 FROM dbo.treg WHERE LTRIM(RTRIM(th_akdk)) = @ta
-                UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE LTRIM(RTRIM(th_akdk)) = @ta
-                UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE LTRIM(RTRIM(th_akdk)) = @ta
+                SELECT DISTINCT nim1 FROM dbo.treg WHERE th_akdk = @ta
+                UNION SELECT DISTINCT nim1 FROM dbo.tkrs06 WHERE th_akdk = @ta
+                UNION SELECT DISTINCT nim1 FROM dbo.t_absensi14 WHERE th_akdk = @ta
             ),
             Scoped AS (
                 SELECT
@@ -1675,7 +1690,7 @@ BEGIN
                     (SELECT ' + @prevExpr + N' FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS PreviewJson
                 FROM dbo.' + QUOTENAME(@cleanTable) + N' src
                 JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, CONVERT(BIGINT, 0x00000000 + SUBSTRING(HASHBYTES(''SHA2_256'', CONVERT(VARCHAR(20), LTRIM(RTRIM(src.nim1)))), 1, 4)) % @bc)
-                WHERE LTRIM(RTRIM(src.th_akdk)) = @ta
+                WHERE src.th_akdk = @ta
             )
             INSERT #LiveRows(Nim1, RowKey, RowHash, PreviewJson)
             SELECT
@@ -1849,6 +1864,90 @@ BEGIN
 END;
 GO
 
+/* 12b. Pembatalan Manual Verifikasi Isi dari Web UI */
+CREATE OR ALTER PROCEDURE dbo.sp_CancelContentVerification
+    @VerificationId UNIQUEIDENTIFIER = NULL,
+    @CancelledBy VARCHAR(50)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+
+    DECLARE @agent UNIQUEIDENTIFIER;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1;
+    IF @agent IS NULL THROW 51103, 'Node backup utama belum didaftarkan.', 1;
+
+    DECLARE @msg NVARCHAR(2000) = CONCAT(N'Dibatalkan oleh operator (', ISNULL(NULLIF(LTRIM(RTRIM(@CancelledBy)), ''), N'System'), N').');
+
+    UPDATE dbo.BackupContentVerificationJob
+    SET Status = 'FAILED',
+        CompletedAt = SYSDATETIME(),
+        LeaseExpiresAt = NULL,
+        ErrorMessage = @msg
+    WHERE AgentId = @agent
+      AND Status IN ('WAITING', 'CLAIMED', 'PROCESSING')
+      AND (@VerificationId IS NULL OR VerificationId = @VerificationId);
+
+    SELECT @@ROWCOUNT AS CancelledCount;
+END;
+GO
+
+/* 12c. Pembaruan Progres & Perpanjangan Lease Verifikasi Isi oleh Agent */
+CREATE OR ALTER PROCEDURE dbo.sp_AgentUpdateContentVerificationProgress
+    @ApiKey NVARCHAR(256),
+    @VerificationId UNIQUEIDENTIFIER,
+    @ProgressMessage NVARCHAR(500)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+
+    DECLARE @agent UNIQUEIDENTIFIER;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1 AND ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Token agent tidak valid.', 1;
+
+    UPDATE dbo.BackupContentVerificationJob
+    SET Status = CASE WHEN Status = 'CLAIMED' THEN 'PROCESSING' ELSE Status END,
+        LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
+        ProgressMessage = LEFT(ISNULL(NULLIF(LTRIM(RTRIM(@ProgressMessage)), ''), ProgressMessage), 500)
+    WHERE VerificationId = @VerificationId
+      AND AgentId = @agent
+      AND Status IN ('CLAIMED', 'PROCESSING');
+
+    SELECT VerificationId, Status, ProgressMessage, LeaseExpiresAt
+    FROM dbo.BackupContentVerificationJob
+    WHERE VerificationId = @VerificationId;
+END;
+GO
+
+/* 12d. Pembersihan Otomatis Antrean WAITING (> 5 mnt) / Lease Kedaluwarsa */
+CREATE OR ALTER PROCEDURE dbo.sp_ExpireStaleContentVerification
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+
+    DECLARE @agent UNIQUEIDENTIFIER;
+    SELECT @agent = AgentId FROM dbo.BackupAgentNode WHERE IsPrimary = 1 AND IsEnabled = 1;
+    IF @agent IS NULL RETURN;
+
+    UPDATE dbo.BackupContentVerificationJob
+    SET Status = 'FAILED',
+        CompletedAt = SYSDATETIME(),
+        LeaseExpiresAt = NULL,
+        ErrorMessage = 'Antrean verifikasi isi tidak diambil oleh agent dalam batas waktu 5 menit. Pastikan layanan BackupAgent sedang berjalan dan terbaru.'
+    WHERE AgentId = @agent
+      AND Status = 'WAITING'
+      AND CreatedAt < DATEADD(MINUTE, -5, SYSDATETIME());
+
+    UPDATE dbo.BackupContentVerificationJob
+    SET Status = 'FAILED',
+        CompletedAt = SYSDATETIME(),
+        LeaseExpiresAt = NULL,
+        ErrorMessage = 'Batas waktu tunggu verifikasi oleh agent kedaluwarsa.'
+    WHERE AgentId = @agent
+      AND Status IN ('CLAIMED', 'PROCESSING')
+      AND LeaseExpiresAt < SYSDATETIME();
+END;
+GO
+
 /* ========================================================================== 
    BAGIAN 15/17 : 07_scheduler\01_configuration_and_schedule.sql
    ========================================================================== */
@@ -1965,6 +2064,9 @@ GRANT EXECUTE ON dbo.sp_AgentComparePeriodDigests TO [IIS APPPOOL\DefaultAppPool
 GRANT EXECUTE ON dbo.sp_AgentCompareBucketDigests TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_AgentCompareBucketRows TO [IIS APPPOOL\DefaultAppPool];
 GRANT EXECUTE ON dbo.sp_AgentCompleteContentVerification TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_CancelContentVerification TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_AgentUpdateContentVerificationProgress TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_ExpireStaleContentVerification TO [IIS APPPOOL\DefaultAppPool];
 GRANT SELECT ON dbo.BackupContentVerificationJob TO [IIS APPPOOL\DefaultAppPool];
 GRANT SELECT ON dbo.BackupContentVerificationPeriod TO [IIS APPPOOL\DefaultAppPool];
 GRANT SELECT ON dbo.BackupContentVerificationDiff TO [IIS APPPOOL\DefaultAppPool];
@@ -2000,6 +2102,7 @@ INSERT @RequiredObjects(ObjectName,ObjectType) VALUES
  ('sp_GetCanonicalTableMetadata','P'),('sp_ComputeLivePeriodDigests','P'),('sp_RequestContentVerification','P'),
  ('sp_AgentClaimContentVerification','P'),('sp_AgentComparePeriodDigests','P'),('sp_AgentCompareBucketDigests','P'),
  ('sp_AgentCompareBucketRows','P'),('sp_AgentCompleteContentVerification','P'),
+ ('sp_CancelContentVerification','P'),('sp_AgentUpdateContentVerificationProgress','P'),('sp_ExpireStaleContentVerification','P'),
  ('BackupJobConfiguration','U'),('sp_SaveBackupJobConfiguration','P');
 
 SELECT ObjectName,ObjectType,
