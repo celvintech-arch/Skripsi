@@ -710,6 +710,55 @@ Menyajikan:
         LoadInventorySummary()
     End Sub
 
+    Protected Sub btnSyncAllPeriods_Click(sender As Object, e As EventArgs)
+        CurrentSection = "reconciliation"
+        Try
+            If Not IsBackupStaff() Then
+                Throw New ApplicationException("Hanya staf operator backup yang berhak menjalankan sinkronisasi data.")
+            End If
+            EnsureBackupServiceReady(ReadBackupServiceState(), "Sinkronisasi semua periode")
+            Dim minTa As String = "", maxTa As String = ""
+            Using cn As New SqlConnection(connstringLive)
+                cn.Open()
+                Using rangeCmd As New SqlCommand("SELECT MIN(RTRIM(p.ThAkdk)) AS MinTa, MAX(RTRIM(p.ThAkdk)) AS MaxTa FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1", cn)
+                    Using rdr = rangeCmd.ExecuteReader()
+                        If rdr.Read() Then
+                            minTa = If(IsDBNull(rdr("MinTa")), "", Convert.ToString(rdr("MinTa")).Trim())
+                            maxTa = If(IsDBNull(rdr("MaxTa")), "", Convert.ToString(rdr("MaxTa")).Trim())
+                        End If
+                    End Using
+                End Using
+                If String.IsNullOrWhiteSpace(minTa) OrElse String.IsNullOrWhiteSpace(maxTa) Then
+                    Throw New ApplicationException("Belum ada data periode di database backup untuk disinkronkan.")
+                End If
+                Using cmd As New SqlCommand("dbo.sp_CreateBackupTransferJob", cn)
+                    cmd.CommandType = CommandType.StoredProcedure
+                    cmd.Parameters.Add("@CutoffThAkdk", SqlDbType.Char, 5).Value = maxTa
+                    cmd.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
+                    cmd.Parameters.Add("@TriggerSource", SqlDbType.VarChar, 10).Value = "MANUAL"
+                    If String.Equals(minTa, maxTa, StringComparison.Ordinal) Then
+                        cmd.Parameters.Add("@SelectionMode", SqlDbType.VarChar, 10).Value = "SINGLE"
+                        cmd.Parameters.Add("@StartThAkdk", SqlDbType.Char, 5).Value = DBNull.Value
+                    Else
+                        cmd.Parameters.Add("@SelectionMode", SqlDbType.VarChar, 10).Value = "RANGE"
+                        cmd.Parameters.Add("@StartThAkdk", SqlDbType.Char, 5).Value = minTa
+                    End If
+                    cmd.Parameters.Add("@SelectedTables", SqlDbType.VarChar, 100).Value = "tbio01,treg,tkrs06,t_absensi14"
+                    Using rd = cmd.ExecuteReader()
+                        If Not rd.Read() Then Throw New ApplicationException("Pembuatan job sinkronisasi semua periode tidak menghasilkan status.")
+                    End Using
+                End Using
+            End Using
+            CurrentSection = "active"
+            LoadActiveJobs()
+            LoadInventorySummary()
+            Dim scopeDesc As String = If(String.Equals(minTa, maxTa, StringComparison.Ordinal), "TA " & Server.HtmlEncode(maxTa), "TA " & Server.HtmlEncode(minTa) & " s.d. " & Server.HtmlEncode(maxTa))
+            litHistoryMessage.Text = "<div class='alert alert-success alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Job Sinkronisasi Backup Semua Periode Berhasil Dibuat!</strong> Antrean sinkronisasi untuk <strong>" & scopeDesc & "</strong> telah dibuat dan akan segera diproses.</div>"
+        Catch ex As Exception
+            litHistoryMessage.Text = "<div class='alert alert-danger alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><strong>Sinkronisasi Semua Periode Gagal:</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
+        End Try
+    End Sub
+
     Protected Sub btnCheckVerification_Click(sender As Object, e As EventArgs)
         CurrentSection = "reconciliation"
         Try
@@ -1088,9 +1137,12 @@ Menyajikan:
                     <i class="fa fa-balance-scale text-primary" style="font-size: 16px;"></i>
                     <span class="font-bold" style="font-size: 14px; color: #1e293b;">Pusat Rekonsiliasi &amp; Sinkronisasi Data per Periode</span>
                 </div>
-                <div>
+                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                    <asp:LinkButton ID="btnSyncAllPeriods" runat="server" CssClass="btn btn-sm btn-warning" style="font-size: 12px; font-weight: 600;" OnClick="btnSyncAllPeriods_Click" OnClientClick="return confirmSyncAllPeriods(this);" Visible='<%# IsBackupStaff() %>' ToolTip="Sinkronkan ulang seluruh periode pada database backup terhadap data aktif saat ini">
+                        <i class="fa fa-refresh"></i> <span>Sinkronkan Semua Periode</span>
+                    </asp:LinkButton>
                     <asp:LinkButton ID="btnCheckVerification" runat="server" CssClass="btn btn-sm btn-default" style="font-size: 12px; font-weight: 600;" OnClick="btnCheckVerification_Click" ToolTip="Periksa kesesuaian jumlah dan isi data seluruh periode">
-                        <i class="fa fa-refresh"></i> <span>Cek Verifikasi Sekarang</span>
+                        <i class="fa fa-shield"></i> <span>Cek Verifikasi Sekarang</span>
                     </asp:LinkButton>
                 </div>
             </div>
@@ -1339,6 +1391,14 @@ function confirmSyncPeriod(button) {
     return backupConfirm(button, "Jalankan job sinkronisasi backup untuk Tahun Akademik " + thAkdk + "? Sistem akan membuat antrean backup data mahasiswa dari database aktif.", {
         title: "Konfirmasi Sinkronisasi TA " + thAkdk,
         confirmText: "Ya, Sinkronkan",
+        confirmColor: "#f39c12",
+        icon: "warning"
+    });
+}
+function confirmSyncAllPeriods(button) {
+    return backupConfirm(button, "Jalankan sinkronisasi backup untuk SEMUA periode yang tercatat pada database backup? Sistem akan menyalin ulang seluruh data aktif terbaru ke database backup.", {
+        title: "Konfirmasi Sinkronisasi Semua Periode",
+        confirmText: "Ya, Sinkronkan Semua",
         confirmColor: "#f39c12",
         icon: "warning"
     });

@@ -239,13 +239,18 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
   Dim batchSize As Integer=1000,requested As Integer
   If Integer.TryParse(GetValue(body,"batchSize"),requested) Then batchSize=requested
   If batchSize<1 OrElse batchSize>1000 Then Throw New HttpException(400,"Ukuran batch backup harus antara 1 dan 1000.")
+  Dim backupScope=GetBackupScope(cn,apiKey,jobId)
+  Dim effectiveBatchSize As Integer = batchSize
+  If backupScope.StartsWith("RANGE:",StringComparison.Ordinal) OrElse backupScope.StartsWith("UP_TO:",StringComparison.Ordinal) Then
+   effectiveBatchSize = Math.Min(batchSize, 150)
+  End If
   Dim nims As New List(Of String)()
   Try
    Using cmd As New SqlCommand("dbo.sp_AgentGetBackupBatch",cn)
     cmd.CommandType=CommandType.StoredProcedure
     cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
     cmd.Parameters.Add("@JobId",SqlDbType.UniqueIdentifier).Value=jobId
-    cmd.Parameters.Add("@BatchSize",SqlDbType.Int).Value=batchSize
+    cmd.Parameters.Add("@BatchSize",SqlDbType.Int).Value=effectiveBatchSize
     Using rd=cmd.ExecuteReader()
      While rd.Read() : nims.Add(rd("Nim1").ToString().Trim()) : End While
     End Using
@@ -254,19 +259,48 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
    Using cmd As New SqlCommand("SET NOCOUNT ON; IF NOT EXISTS(SELECT 1 FROM dbo.BackupTransferJob j JOIN dbo.BackupAgentNode a ON a.AgentId=j.AgentId WHERE j.JobId=@j AND j.OperationType='BACKUP' AND j.Status IN('CLAIMED','TRANSFERRING') AND a.IsPrimary=1 AND a.IsEnabled=1 AND a.ApiKeyHash=HASHBYTES('SHA2_256',@t)) THROW 51104,'Job atau token tidak valid.',1; UPDATE dbo.BackupTransferJob SET Status='TRANSFERRING',LeaseExpiresAt=DATEADD(MINUTE,10,SYSDATETIME()) WHERE JobId=@j; SELECT TOP(@s) Nim1 FROM dbo.BackupTransferJobStudent WHERE JobId=@j AND Status='PENDING' ORDER BY Nim1;",cn)
     cmd.Parameters.Add("@j",SqlDbType.UniqueIdentifier).Value=jobId
     cmd.Parameters.Add("@t",SqlDbType.NVarChar,256).Value=apiKey
-    cmd.Parameters.Add("@s",SqlDbType.Int).Value=batchSize
+    cmd.Parameters.Add("@s",SqlDbType.Int).Value=effectiveBatchSize
     Using rd=cmd.ExecuteReader()
      While rd.Read() : nims.Add(rd("Nim1").ToString().Trim()) : End While
     End Using
    End Using
   End Try
-  Dim backupScope=GetBackupScope(cn,apiKey,jobId)
   Dim selectedTables=GetSelectedJobTables(cn,apiKey,jobId,"BACKUP")
-  Dim tables As New Dictionary(Of String,Object)()
-  For Each sourceTable In selectedTables
-   tables(sourceTable & "_backup")=GetRows(cn,sourceTable,nims,If(sourceTable="tbio01","",backupScope))
-  Next
-  Return New With {.ok=True,.jobId=jobText,.batchSize=batchSize,.nims=nims,.backupScope=backupScope,.selectedTables=String.Join(",",selectedTables.ToArray()),.tables=tables}
+  If nims.Count=0 Then
+   Dim emptyTables As New Dictionary(Of String,Object)()
+   For Each sourceTable In selectedTables : emptyTables(sourceTable & "_backup")=New List(Of Dictionary(Of String,Object))() : Next
+   Return New With {.ok=True,.jobId=jobText,.batchSize=0,.nims=nims,.backupScope=backupScope,.selectedTables=String.Join(",",selectedTables.ToArray()),.tables=emptyTables}
+  End If
+
+  Dim currentNims As New List(Of String)(nims)
+  Do
+   Dim tables As New Dictionary(Of String,Object)()
+   Dim totalRows As Integer = 0
+   For Each sourceTable In selectedTables
+    Dim tableRows = GetRows(cn,sourceTable,currentNims,If(sourceTable="tbio01","",backupScope))
+    totalRows += tableRows.Count
+    tables(sourceTable & "_backup") = tableRows
+   Next
+   If totalRows > 150000 AndAlso currentNims.Count > 1 Then
+    currentNims = currentNims.GetRange(0, Math.Max(1, currentNims.Count \ 2))
+    Continue Do
+   End If
+   Dim resultObj = New With {.ok=True,.jobId=jobText,.batchSize=currentNims.Count,.nims=currentNims,.backupScope=backupScope,.selectedTables=String.Join(",",selectedTables.ToArray()),.tables=tables}
+   Try
+    Dim testJson = CreateJsonSerializer().Serialize(resultObj)
+    If testJson.Length > 52428800 AndAlso currentNims.Count > 1 Then
+     currentNims = currentNims.GetRange(0, Math.Max(1, currentNims.Count \ 2))
+     Continue Do
+    End If
+   Catch ex As InvalidOperationException
+    If currentNims.Count > 1 Then
+     currentNims = currentNims.GetRange(0, Math.Max(1, currentNims.Count \ 2))
+     Continue Do
+    End If
+    Throw
+   End Try
+   Return resultObj
+  Loop
  End Function
 
  Private Function NormalizeSelectedTables(value As String) As List(Of String)
@@ -357,7 +391,24 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
    Using rd=cmd.ExecuteReader()
     While rd.Read()
      Dim row As New Dictionary(Of String,Object)()
-     For i As Integer=0 To rd.FieldCount-1 : row(rd.GetName(i))=If(rd.IsDBNull(i),Nothing,rd.GetValue(i)) : Next
+     For i As Integer=0 To rd.FieldCount-1
+      If rd.IsDBNull(i) Then
+       row(rd.GetName(i))=Nothing
+      Else
+       Dim val=rd.GetValue(i)
+       If TypeOf val Is DateTime Then
+        row(rd.GetName(i))=DirectCast(val,DateTime).ToString("yyyy-MM-ddTHH:mm:ss.fffffff",CultureInfo.InvariantCulture)
+       ElseIf TypeOf val Is DateTimeOffset Then
+        row(rd.GetName(i))=DirectCast(val,DateTimeOffset).ToString("o",CultureInfo.InvariantCulture)
+       ElseIf TypeOf val Is TimeSpan Then
+        row(rd.GetName(i))=DirectCast(val,TimeSpan).ToString("c",CultureInfo.InvariantCulture)
+       ElseIf TypeOf val Is Byte() Then
+        row(rd.GetName(i))=Convert.ToBase64String(DirectCast(val,Byte()))
+       Else
+        row(rd.GetName(i))=val
+       End If
+      End If
+     Next
      result.Add(row)
     End While
    End Using
@@ -368,16 +419,67 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
  Private Function ConfirmBackupBatch(cn As SqlConnection,apiKey As String,jobText As String,body As Dictionary(Of String,Object)) As Object
   Dim jobId As Guid
   If Not Guid.TryParse(jobText,jobId) OrElse Not body.ContainsKey("nims") Then Throw New HttpException(400,"Konfirmasi batch tidak valid.")
+  Dim statusVal As String = "", copiedCount As Integer = 0, pendingCount As Integer = 0
   Using cmd As New SqlCommand("dbo.sp_AgentConfirmBackupBatch",cn)
    cmd.CommandType=CommandType.StoredProcedure
    cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
    cmd.Parameters.Add("@JobId",SqlDbType.UniqueIdentifier).Value=jobId
    cmd.Parameters.Add("@NimsJson",SqlDbType.NVarChar,-1).Value=CreateJsonSerializer().Serialize(body("nims"))
    Using rd=cmd.ExecuteReader()
-    If rd.Read() Then Return New With {.ok=True,.status=rd("Status").ToString(),.copiedStudents=Convert.ToInt32(rd("CopiedStudents")),.pendingStudents=Convert.ToInt32(rd("PendingStudents"))}
+    If rd.Read() Then
+     statusVal=rd("Status").ToString()
+     copiedCount=Convert.ToInt32(rd("CopiedStudents"))
+     pendingCount=Convert.ToInt32(rd("PendingStudents"))
+    End If
    End Using
   End Using
-  Throw New HttpException(500,"Konfirmasi backup tidak menghasilkan status.")
+  If String.IsNullOrEmpty(statusVal) Then Throw New HttpException(500,"Konfirmasi backup tidak menghasilkan status.")
+
+  If String.Equals(statusVal,"SUCCESS",StringComparison.OrdinalIgnoreCase) AndAlso pendingCount=0 Then
+   Try
+    Dim scope = GetBackupScope(cn,apiKey,jobId)
+    Dim resetSql As String = "IF COL_LENGTH('dbo.BackupAgentPeriodInventory','ContentStatus') IS NOT NULL BEGIN " &
+     "UPDATE p SET p.ContentStatus='UNVERIFIED', p.ContentMismatchCount=0, p.ContentVerifiedAt=NULL " &
+     "FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId " &
+     "WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND a.ApiKeyHash=HASHBYTES('SHA2_256',@t)"
+    Dim singleTa As String = ""
+    Using resetCmd As New SqlCommand("",cn)
+     resetCmd.Parameters.Add("@t",SqlDbType.NVarChar,256).Value=apiKey
+     If scope.StartsWith("SINGLE:",StringComparison.Ordinal) Then
+      singleTa = scope.Substring(7).Trim()
+      If IsAcademicPeriod(singleTa) Then
+       resetSql &= " AND p.ThAkdk=@ta"
+       resetCmd.Parameters.Add("@ta",SqlDbType.Char,5).Value=singleTa
+      End If
+     ElseIf scope.StartsWith("UP_TO:",StringComparison.Ordinal) Then
+      Dim endTa = scope.Substring(6).Trim()
+      If IsAcademicPeriod(endTa) Then
+       resetSql &= " AND p.ThAkdk<=@taEnd"
+       resetCmd.Parameters.Add("@taEnd",SqlDbType.Char,5).Value=endTa
+      End If
+     ElseIf scope.StartsWith("RANGE:",StringComparison.Ordinal) Then
+      Dim parts = scope.Substring(6).Split("-"c)
+      If parts.Length=2 AndAlso IsAcademicPeriod(parts(0).Trim()) AndAlso IsAcademicPeriod(parts(1).Trim()) Then
+       resetSql &= " AND p.ThAkdk BETWEEN @taStart AND @taEnd"
+       resetCmd.Parameters.Add("@taStart",SqlDbType.Char,5).Value=parts(0).Trim()
+       resetCmd.Parameters.Add("@taEnd",SqlDbType.Char,5).Value=parts(1).Trim()
+      End If
+     End If
+     resetSql &= "; END;"
+     resetCmd.CommandText = resetSql
+     resetCmd.ExecuteNonQuery()
+    End Using
+    Using reqCmd As New SqlCommand("dbo.sp_RequestContentVerification",cn)
+     reqCmd.CommandType=CommandType.StoredProcedure
+     reqCmd.Parameters.Add("@ThAkdk",SqlDbType.Char,5).Value=If(IsAcademicPeriod(singleTa),CObj(singleTa),DBNull.Value)
+     reqCmd.Parameters.Add("@RequestedBy",SqlDbType.VarChar,50).Value="AutoAfterSync"
+     reqCmd.ExecuteNonQuery()
+    End Using
+   Catch
+   End Try
+  End If
+
+  Return New With {.ok=True,.status=statusVal,.copiedStudents=copiedCount,.pendingStudents=pendingCount}
  End Function
 
  Private Function SyncInventory(cn As SqlConnection,apiKey As String,body As Dictionary(Of String,Object)) As Object
@@ -675,15 +777,23 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
 
  Private Function ConvertBulkValue(value As Object,dataType As Type) As Object
   If value Is Nothing Then Return DBNull.Value
+  If dataType Is GetType(Byte()) AndAlso TypeOf value Is String Then Return Convert.FromBase64String(DirectCast(value,String))
   If dataType Is GetType(Byte()) AndAlso TypeOf value Is System.Collections.IList Then
    Dim a=DirectCast(value,System.Collections.IList),b(a.Count-1) As Byte
    For i As Integer=0 To a.Count-1 : b(i)=Convert.ToByte(a(i)) : Next
    Return b
   End If
   If dataType Is GetType(Guid) Then Return Guid.Parse(Convert.ToString(value))
-  If dataType Is GetType(DateTime) Then Return Convert.ToDateTime(value)
-  If dataType Is GetType(DateTimeOffset) Then Return DateTimeOffset.Parse(Convert.ToString(value))
-  If dataType Is GetType(TimeSpan) Then Return TimeSpan.Parse(Convert.ToString(value))
+  If dataType Is GetType(DateTime) Then
+   If TypeOf value Is DateTime Then
+    Dim dt = DirectCast(value,DateTime)
+    Return If(dt.Kind=DateTimeKind.Utc,dt.ToLocalTime(),dt)
+   End If
+   Dim parsedDt = DateTime.Parse(Convert.ToString(value),CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind)
+   Return If(parsedDt.Kind=DateTimeKind.Utc,parsedDt.ToLocalTime(),parsedDt)
+  End If
+  If dataType Is GetType(DateTimeOffset) Then Return DateTimeOffset.Parse(Convert.ToString(value),CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind)
+  If dataType Is GetType(TimeSpan) Then Return TimeSpan.Parse(Convert.ToString(value),CultureInfo.InvariantCulture)
   Return Convert.ChangeType(value,dataType,System.Globalization.CultureInfo.InvariantCulture)
  End Function
  Private Function GetColumnTypes(cn As SqlConnection,tx As SqlTransaction,tableName As String) As List(Of KeyValuePair(Of String,String))
@@ -757,7 +867,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
      Dim skipPeriods As New List(Of String)()
      If String.IsNullOrWhiteSpace(targetTa) Then
       Try
-       Using skipCmd As New SqlCommand("SELECT RTRIM(p.ThAkdk) AS ThAkdk FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND ISNULL(p.ContentStatus,'UNVERIFIED') IN ('CONTENT_MATCH','ARCHIVED') AND p.ContentVerifiedAt IS NOT NULL AND p.UpdatedAt<=p.ContentVerifiedAt AND ISNULL(p.VerificationStatus,'UNVERIFIED')<>'MISMATCH'",cn)
+       Using skipCmd As New SqlCommand("SELECT RTRIM(p.ThAkdk) AS ThAkdk FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND ISNULL(p.ContentStatus,'UNVERIFIED') IN ('CONTENT_MATCH','ARCHIVED') AND p.ContentVerifiedAt IS NOT NULL AND ISNULL(p.VerificationStatus,'UNVERIFIED')<>'MISMATCH'",cn)
         Using srd=skipCmd.ExecuteReader()
          While srd.Read()
           Dim taVal=srd("ThAkdk").ToString().Trim()

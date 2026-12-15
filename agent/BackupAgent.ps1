@@ -190,9 +190,17 @@ function New-BackupDataTable($cn,$tx,[string]$target,$columns,$rows) {
    $value=$prop.Value;$dataType=$table.Columns[$col.name].DataType
    if($dataType -eq [byte[]] -and $value -is [string]){$value=[Convert]::FromBase64String($value)}
    elseif($dataType -eq [Guid] -and $value -isnot [Guid]){$value=[Guid]$value}
-   elseif($dataType -eq [DateTime] -and $value -isnot [DateTime]){$value=[DateTime]$value}
-   elseif($dataType -eq [DateTimeOffset] -and $value -isnot [DateTimeOffset]){$value=[DateTimeOffset]$value}
-   elseif($dataType -eq [TimeSpan] -and $value -isnot [TimeSpan]){$value=[TimeSpan]::Parse([string]$value)}
+   elseif($dataType -eq [DateTime]){
+    if($value -is [DateTime]){
+     if($value.Kind -eq [DateTimeKind]::Utc){$value=$value.ToLocalTime()}
+    } else {
+     $parsed=[DateTime]::Parse([string]$value,[System.Globalization.CultureInfo]::InvariantCulture,[System.Globalization.DateTimeStyles]::RoundtripKind)
+     if($parsed.Kind -eq [DateTimeKind]::Utc){$parsed=$parsed.ToLocalTime()}
+     $value=$parsed
+    }
+   }
+   elseif($dataType -eq [DateTimeOffset] -and $value -isnot [DateTimeOffset]){$value=[DateTimeOffset]::Parse([string]$value,[System.Globalization.CultureInfo]::InvariantCulture,[System.Globalization.DateTimeStyles]::RoundtripKind)}
+   elseif($dataType -eq [TimeSpan] -and $value -isnot [TimeSpan]){$value=[TimeSpan]::Parse([string]$value,[System.Globalization.CultureInfo]::InvariantCulture)}
    $dataRow[$col.name]=$value
   }
   [void]$table.Rows.Add($dataRow)
@@ -333,7 +341,7 @@ function Save-BackupBatch($batch,$schema) {
     $periodFilter=' AND LTRIM(RTRIM(th_akdk)) IN ('+($periodParameters -join ',')+')'
    }
    $cmd.CommandText='SELECT '+($cols -join ',')+' FROM dbo.'+(Quote-Id $table)+' WHERE nim1 IN ('+($ps -join ',')+')'+$periodFilter;$rd=$cmd.ExecuteReader()
-  while($rd.Read()){$row=[ordered]@{};for($i=0;$i -lt $rd.FieldCount;$i++){$row[$rd.GetName($i)]=if($rd.IsDBNull($i)){$null}else{$rd.GetValue($i)}};$result+=[pscustomobject]$row};$rd.Close()
+  while($rd.Read()){$row=[ordered]@{};for($i=0;$i -lt $rd.FieldCount;$i++){if($rd.IsDBNull($i)){$row[$rd.GetName($i)]=$null}else{$v=$rd.GetValue($i);if($v -is [DateTime]){$row[$rd.GetName($i)]=$v.ToString('yyyy-MM-ddTHH:mm:ss.fffffff',[System.Globalization.CultureInfo]::InvariantCulture)}elseif($v -is [DateTimeOffset]){$row[$rd.GetName($i)]=$v.ToString('o',[System.Globalization.CultureInfo]::InvariantCulture)}elseif($v -is [TimeSpan]){$row[$rd.GetName($i)]=$v.ToString('c',[System.Globalization.CultureInfo]::InvariantCulture)}elseif($v -is [byte[]]){$row[$rd.GetName($i)]=[Convert]::ToBase64String($v)}else{$row[$rd.GetName($i)]=$v}}};$result+=[pscustomobject]$row};$rd.Close()
  }finally{$cn.Close()};return $result
 }
 function Get-RestorePeriods([string]$thAkdkList) {
@@ -486,12 +494,12 @@ function Process-BackupJobs($schema,$database) {
   $baseline=$null
   try{$baseline=Invoke-AgentApi 'backupmetrics' @{databaseReady=$database.Ready;message='Mengambil baseline sebelum backup';phase='baseline';jobId=[string]$claim.jobId}}catch{Write-AgentLog ('Peringatan: baseline job '+$claim.jobId+' tidak tercatat: '+$_.Exception.Message)}
   do{
-   $batch=Invoke-AgentApi 'backupbatch' @{databaseReady=$database.Ready;message='Proses Backup';jobId=[string]$claim.jobId;batchSize=$script:BackupBatchSize}
+   $batch=Invoke-AgentApi 'backupbatch' @{databaseReady=$database.Ready;message='Proses Backup';jobId=[string]$claim.jobId;batchSize=$script:BackupBatchSize} 300
    if(@($batch.nims).Count -eq 0){break}
    if(-not (Update-JobProgress $claim 'Proses Backup' @($batch.nims).Count 0)){return}
    Save-BackupBatch $batch $schema
    if(-not (Update-JobProgress $claim 'Proses Backup' @($batch.nims).Count 0)){return}
-   $confirm=Invoke-AgentApi 'backupconfirm' @{databaseReady=$database.Ready;message='Proses Backup';jobId=[string]$claim.jobId;nims=@($batch.nims)}
+   $confirm=Invoke-AgentApi 'backupconfirm' @{databaseReady=$database.Ready;message='Proses Backup';jobId=[string]$claim.jobId;nims=@($batch.nims)} 300
    Write-AgentLog ('Backup job '+$claim.jobId+': '+$confirm.status+'; tersalin '+$confirm.copiedStudents+' mahasiswa.')
   }while([int]$confirm.pendingStudents -gt 0)
   if([string]$confirm.status -eq 'SUCCESS'){

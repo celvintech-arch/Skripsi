@@ -639,6 +639,21 @@ BEGIN
  IF NOT EXISTS(SELECT 1 FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='PENDING')
  BEGIN
    UPDATE dbo.BackupTransferJob SET Status='SUCCESS',CompletedAt=SYSDATETIME(),LeaseExpiresAt=NULL,ProgressMessage=NULL,ResultMessage=COALESCE(ResultMessage,CONCAT(ProcessedStudents,' Data Mahasiswa Berhasil Dibackup')),ErrorMessage=NULL WHERE JobId=@JobId;
+   IF COL_LENGTH('dbo.BackupAgentPeriodInventory','ContentStatus') IS NOT NULL
+   BEGIN
+    DECLARE @agentId UNIQUEIDENTIFIER,@scopeText NVARCHAR(30);
+    SELECT @agentId=AgentId,@scopeText=UPPER(LTRIM(RTRIM(ISNULL(RestoreThAkdkList,'')))) FROM dbo.BackupTransferJob WHERE JobId=@JobId;
+    UPDATE p
+    SET p.ContentStatus='UNVERIFIED', p.ContentMismatchCount=0, p.ContentVerifiedAt=NULL
+    FROM dbo.BackupAgentPeriodInventory p
+    WHERE p.AgentId=@agentId
+      AND (
+       @scopeText=''
+       OR (@scopeText LIKE 'SINGLE:[0-9][0-9][0-9][0-9][0-9]' AND p.ThAkdk=SUBSTRING(@scopeText,8,5))
+       OR (@scopeText LIKE 'UP_TO:[0-9][0-9][0-9][0-9][0-9]' AND p.ThAkdk<=SUBSTRING(@scopeText,7,5))
+       OR (@scopeText LIKE 'RANGE:[0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9]' AND p.ThAkdk BETWEEN SUBSTRING(@scopeText,7,5) AND SUBSTRING(@scopeText,13,5))
+      );
+   END;
  END;
  COMMIT;
  SELECT Status,ProcessedStudents CopiedStudents,(SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='PENDING') PendingStudents FROM dbo.BackupTransferJob WHERE JobId=@JobId;
