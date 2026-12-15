@@ -664,10 +664,12 @@ BEGIN
   WHERE j.JobId=@JobId AND j.OperationType='BACKUP' AND j.Status IN('CLAIMED','TRANSFERRING') AND a.IsPrimary=1 AND a.IsEnabled=1 AND a.ApiKeyHash=HASHBYTES('SHA2_256',@ApiKey)) BEGIN ROLLBACK; THROW 51104,'Job atau token tidak valid.',1; END;
  ;WITH n AS(SELECT DISTINCT CONVERT(char(9),[value]) Nim1 FROM OPENJSON(@NimsJson) WHERE LEN(CONVERT(varchar(30),[value]))=9)
  UPDATE s SET Status='COPIED' FROM dbo.BackupTransferJobStudent s JOIN n ON n.Nim1=s.Nim1 WHERE s.JobId=@JobId AND s.Status='PENDING';
- UPDATE dbo.BackupTransferJob SET Status='TRANSFERRING',LeaseExpiresAt=DATEADD(MINUTE,5,SYSDATETIME()),ProcessedStudents=(SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='COPIED') WHERE JobId=@JobId;
+ DECLARE @copied INT=(SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='COPIED');
+ UPDATE dbo.BackupTransferJob SET Status='TRANSFERRING',LeaseExpiresAt=DATEADD(MINUTE,10,SYSDATETIME()),ProcessedStudents=@copied WHERE JobId=@JobId;
  IF NOT EXISTS(SELECT 1 FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='PENDING')
  BEGIN
-   UPDATE dbo.BackupTransferJob SET Status='SUCCESS',CompletedAt=SYSDATETIME(),LeaseExpiresAt=NULL,ProgressMessage=NULL,ResultMessage=COALESCE(ResultMessage,CONCAT(ProcessedStudents,' Data Mahasiswa Berhasil Dibackup')),ErrorMessage=NULL WHERE JobId=@JobId;
+   DECLARE @skipped INT=(SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='SKIPPED');
+   UPDATE dbo.BackupTransferJob SET Status='SUCCESS',CompletedAt=SYSDATETIME(),LeaseExpiresAt=NULL,ProgressMessage=NULL,TotalStudents=CASE WHEN @skipped>0 THEN @copied ELSE TotalStudents END,ResultMessage=COALESCE(ResultMessage,CONCAT(@copied,' Data Mahasiswa Berhasil Dibackup',CASE WHEN @skipped>0 THEN CONCAT(' (',@skipped,' dilewati karena sudah identik)') ELSE '' END)),ErrorMessage=NULL WHERE JobId=@JobId;
    IF COL_LENGTH('dbo.BackupAgentPeriodInventory','ContentStatus') IS NOT NULL
    BEGIN
     DECLARE @agentId UNIQUEIDENTIFIER,@scopeText NVARCHAR(MAX);
@@ -909,11 +911,11 @@ BEGIN
 
  -- Hitung verifikasi data aktif (live) vs data backup untuk periode bersangkutan
  ;WITH LiveAcademicRows AS (
-  SELECT r.th_akdk, r.nim1 FROM dbo.treg r JOIN @items i ON i.ThAkdk = r.th_akdk
+  SELECT DISTINCT r.th_akdk, r.nim1 FROM dbo.treg r JOIN @items i ON i.ThAkdk = r.th_akdk
   UNION
-  SELECT k.th_akdk, k.nim1 FROM dbo.tkrs06 k JOIN @items i ON i.ThAkdk = k.th_akdk
+  SELECT DISTINCT k.th_akdk, k.nim1 FROM dbo.tkrs06 k JOIN @items i ON i.ThAkdk = k.th_akdk
   UNION
-  SELECT a.th_akdk, a.nim1 FROM dbo.t_absensi14 a JOIN @items i ON i.ThAkdk = a.th_akdk
+  SELECT DISTINCT a.th_akdk, a.nim1 FROM dbo.t_absensi14 a JOIN @items i ON i.ThAkdk = a.th_akdk
  ),
  LiveCounts AS (
   SELECT a.th_akdk, COUNT(DISTINCT a.nim1) AS LiveCount
@@ -950,11 +952,11 @@ BEGIN
   INSERT @targets(ThAkdk) SELECT DISTINCT ThAkdk FROM dbo.BackupAgentPeriodInventory;
 
  ;WITH LiveAcademicRows AS (
-  SELECT r.th_akdk, r.nim1 FROM dbo.treg r JOIN @targets t ON t.ThAkdk = r.th_akdk
+  SELECT DISTINCT r.th_akdk, r.nim1 FROM dbo.treg r JOIN @targets t ON t.ThAkdk = r.th_akdk
   UNION
-  SELECT k.th_akdk, k.nim1 FROM dbo.tkrs06 k JOIN @targets t ON t.ThAkdk = k.th_akdk
+  SELECT DISTINCT k.th_akdk, k.nim1 FROM dbo.tkrs06 k JOIN @targets t ON t.ThAkdk = k.th_akdk
   UNION
-  SELECT a.th_akdk, a.nim1 FROM dbo.t_absensi14 a JOIN @targets t ON t.ThAkdk = a.th_akdk
+  SELECT DISTINCT a.th_akdk, a.nim1 FROM dbo.t_absensi14 a JOIN @targets t ON t.ThAkdk = a.th_akdk
  ),
  LiveCounts AS (
   SELECT a.th_akdk, COUNT(DISTINCT a.nim1) AS LiveCount
@@ -2343,6 +2345,406 @@ GRANT EXECUTE ON dbo.sp_ExpireStaleContentVerification TO [IIS APPPOOL\DefaultAp
 GRANT SELECT ON dbo.BackupContentVerificationJob TO [IIS APPPOOL\DefaultAppPool];
 GRANT SELECT ON dbo.BackupContentVerificationPeriod TO [IIS APPPOOL\DefaultAppPool];
 GRANT SELECT ON dbo.BackupContentVerificationDiff TO [IIS APPPOOL\DefaultAppPool];
+GO
+
+/* Delta Sync Level-2 & Level-2.5 untuk Job Backup */
+CREATE OR ALTER PROCEDURE dbo.sp_AgentCompareBackupBuckets
+    @ApiKey NVARCHAR(256),
+    @JobId UNIQUEIDENTIFIER,
+    @BucketCount INT = 128,
+    @PeriodsJson NVARCHAR(MAX),
+    @BackupBucketsJson NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISJSON(@PeriodsJson) <> 1 OR ISJSON(@BackupBucketsJson) <> 1
+        THROW 51307, 'Payload delta bucket tidak valid.', 1;
+
+    DECLARE @agent UNIQUEIDENTIFIER, @selectedTables VARCHAR(100);
+    SELECT @agent = a.AgentId, @selectedTables = j.SelectedTables
+    FROM dbo.BackupTransferJob j
+    JOIN dbo.BackupAgentNode a ON a.AgentId = j.AgentId
+    WHERE j.JobId = @JobId
+      AND j.OperationType = 'BACKUP'
+      AND j.Status IN ('CLAIMED', 'TRANSFERRING')
+      AND a.IsPrimary = 1 AND a.IsEnabled = 1 AND a.ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Job atau token tidak valid.', 1;
+
+    IF @BucketCount < 8 OR @BucketCount > 1024 SET @BucketCount = 128;
+
+    UPDATE dbo.BackupTransferJob
+    SET Status = 'TRANSFERRING',
+        LeaseExpiresAt = DATEADD(MINUTE, 15, SYSDATETIME()),
+        ProgressMessage = 'Delta Sync: Membandingkan ringkasan bucket data aktif vs backup...'
+    WHERE JobId = @JobId;
+
+    IF OBJECT_ID('tempdb..#DeltaPeriods') IS NOT NULL DROP TABLE #DeltaPeriods;
+    CREATE TABLE #DeltaPeriods (ThAkdk CHAR(5) NOT NULL PRIMARY KEY);
+    INSERT #DeltaPeriods(ThAkdk)
+    SELECT DISTINCT CONVERT(CHAR(5), LTRIM(RTRIM([value])))
+    FROM OPENJSON(@PeriodsJson)
+    WHERE LTRIM(RTRIM([value])) LIKE '[0-9][0-9][0-9][0-9][0-9]';
+
+    DECLARE @backupBuckets TABLE
+    (
+        ThAkdk CHAR(5) NOT NULL,
+        TableName VARCHAR(30) NOT NULL,
+        BucketId INT NOT NULL,
+        BackupRowCount BIGINT NOT NULL,
+        BackupDigest CHAR(64) NOT NULL,
+        PRIMARY KEY (ThAkdk, TableName, BucketId)
+    );
+    INSERT @backupBuckets(ThAkdk, TableName, BucketId, BackupRowCount, BackupDigest)
+    SELECT
+        CONVERT(CHAR(5), LTRIM(RTRIM(JSON_VALUE([value], '$.thAkdk')))),
+        LOWER(LTRIM(RTRIM(JSON_VALUE([value], '$.tableName')))),
+        CONVERT(INT, JSON_VALUE([value], '$.bucketId')),
+        CONVERT(BIGINT, JSON_VALUE([value], '$.rowCount')),
+        LOWER(CONVERT(CHAR(64), LTRIM(RTRIM(JSON_VALUE([value], '$.digestHash')))))
+    FROM OPENJSON(@BackupBucketsJson)
+    WHERE JSON_VALUE([value], '$.thAkdk') LIKE '[0-9][0-9][0-9][0-9][0-9]'
+      AND LOWER(LTRIM(RTRIM(JSON_VALUE([value], '$.tableName')))) IN ('tbio01','treg','tkrs06','t_absensi14');
+
+    IF OBJECT_ID('tempdb..#LiveDeltaBuckets') IS NOT NULL DROP TABLE #LiveDeltaBuckets;
+    CREATE TABLE #LiveDeltaBuckets
+    (
+        ThAkdk CHAR(5) NOT NULL,
+        TableName VARCHAR(30) NOT NULL,
+        BucketId INT NOT NULL,
+        LiveRowCount BIGINT NOT NULL,
+        LiveDigest CHAR(64) NOT NULL,
+        PRIMARY KEY (ThAkdk, TableName, BucketId)
+    );
+
+    DECLARE @tables TABLE (TableName VARCHAR(30) PRIMARY KEY);
+    INSERT @tables
+    SELECT DISTINCT LOWER(LTRIM(RTRIM([value])))
+    FROM STRING_SPLIT(ISNULL(@selectedTables, 'tbio01,treg,tkrs06,t_absensi14'), ',')
+    WHERE LOWER(LTRIM(RTRIM([value]))) IN ('tbio01','treg','tkrs06','t_absensi14');
+
+    DECLARE @curTable VARCHAR(30), @canonicalExpr NVARCHAR(MAX), @keyExpr NVARCHAR(MAX), @prevExpr NVARCHAR(MAX), @fastExpr NVARCHAR(MAX), @sql NVARCHAR(MAX);
+    DECLARE cur CURSOR LOCAL FAST_FORWARD FOR SELECT TableName FROM @tables;
+    OPEN cur;
+    FETCH NEXT FROM cur INTO @curTable;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        EXEC dbo.sp_GetCanonicalTableMetadata @curTable, 0, @canonicalExpr OUTPUT, @keyExpr OUTPUT, @prevExpr OUTPUT, @fastExpr OUTPUT;
+
+        IF @curTable = 'tbio01'
+        BEGIN
+            SET @sql = N'
+                IF OBJECT_ID(''tempdb..#DeltaPeriodNims'') IS NOT NULL DROP TABLE #DeltaPeriodNims;
+                CREATE TABLE #DeltaPeriodNims (ThAkdk CHAR(5) NOT NULL, nim1 CHAR(9) NOT NULL, PRIMARY KEY (ThAkdk, nim1));
+                INSERT #DeltaPeriodNims(ThAkdk, nim1)
+                SELECT DISTINCT r.th_akdk, r.nim1 FROM dbo.treg r JOIN #DeltaPeriods p ON p.ThAkdk = r.th_akdk
+                UNION
+                SELECT DISTINCT k.th_akdk, k.nim1 FROM dbo.tkrs06 k JOIN #DeltaPeriods p ON p.ThAkdk = k.th_akdk
+                UNION
+                SELECT DISTINCT a.th_akdk, a.nim1 FROM dbo.t_absensi14 a JOIN #DeltaPeriods p ON p.ThAkdk = a.th_akdk;
+
+                ;WITH FastRows AS (
+                    SELECT pn.ThAkdk,
+                           CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
+                           BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
+                           CHECKSUM(' + @fastExpr + N') AS Cs
+                    FROM #DeltaPeriodNims pn
+                    JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
+                )
+                INSERT #LiveDeltaBuckets(ThAkdk, TableName, BucketId, LiveRowCount, LiveDigest)
+                SELECT ThAkdk, ''tbio01'', BucketId, COUNT_BIG(Bc),
+                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
+                        CONVERT(VARCHAR(30), COUNT_BIG(Bc)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
+                    )), 2))
+                FROM FastRows
+                GROUP BY ThAkdk, BucketId;';
+        END
+        ELSE
+        BEGIN
+            SET @sql = N'
+                ;WITH FastRows AS (
+                    SELECT p.ThAkdk,
+                           CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
+                           BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
+                           CHECKSUM(' + @fastExpr + N') AS Cs
+                    FROM dbo.' + QUOTENAME(@curTable) + N' src
+                    JOIN #DeltaPeriods p ON p.ThAkdk = src.th_akdk
+                )
+                INSERT #LiveDeltaBuckets(ThAkdk, TableName, BucketId, LiveRowCount, LiveDigest)
+                SELECT ThAkdk, ''' + @curTable + N''', BucketId, COUNT_BIG(Bc),
+                    LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
+                        CONVERT(VARCHAR(30), COUNT_BIG(Bc)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), '':'',
+                        CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
+                    )), 2))
+                FROM FastRows
+                GROUP BY ThAkdk, BucketId;';
+        END;
+
+        EXEC sys.sp_executesql @sql, N'@bc INT', @bc = @BucketCount;
+        FETCH NEXT FROM cur INTO @curTable;
+    END;
+    CLOSE cur;
+    DEALLOCATE cur;
+
+    SELECT
+        COALESCE(l.ThAkdk, b.ThAkdk) AS ThAkdk,
+        COALESCE(l.TableName, b.TableName) AS TableName,
+        COALESCE(l.BucketId, b.BucketId) AS BucketId,
+        ISNULL(l.LiveRowCount, 0) AS LiveRowCount,
+        ISNULL(b.BackupRowCount, 0) AS BackupRowCount
+    FROM #LiveDeltaBuckets l
+    FULL OUTER JOIN @backupBuckets b
+        ON b.ThAkdk = l.ThAkdk AND b.TableName = l.TableName AND b.BucketId = l.BucketId
+    WHERE ISNULL(l.LiveRowCount, 0) <> ISNULL(b.BackupRowCount, 0)
+       OR ISNULL(l.LiveDigest, '') <> ISNULL(b.BackupDigest, '')
+    ORDER BY ThAkdk DESC, TableName, BucketId;
+END;
+GO
+
+CREATE OR ALTER PROCEDURE dbo.sp_AgentCompareBackupBucketNims
+    @ApiKey NVARCHAR(256),
+    @JobId UNIQUEIDENTIFIER,
+    @BucketCount INT = 128,
+    @TableName VARCHAR(30),
+    @TargetBucketsJson NVARCHAR(MAX),
+    @BackupNimsJson NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISJSON(@TargetBucketsJson) <> 1 OR ISJSON(@BackupNimsJson) <> 1
+        THROW 51308, 'Payload NIM delta sync tidak valid.', 1;
+
+    DECLARE @agent UNIQUEIDENTIFIER;
+    SELECT @agent = a.AgentId
+    FROM dbo.BackupTransferJob j
+    JOIN dbo.BackupAgentNode a ON a.AgentId = j.AgentId
+    WHERE j.JobId = @JobId
+      AND j.OperationType = 'BACKUP'
+      AND j.Status IN ('CLAIMED', 'TRANSFERRING')
+      AND a.IsPrimary = 1 AND a.IsEnabled = 1 AND a.ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Job atau token tidak valid.', 1;
+
+    DECLARE @cleanTable VARCHAR(30) = LOWER(LTRIM(RTRIM(@TableName)));
+    IF @cleanTable NOT IN ('tbio01','treg','tkrs06','t_absensi14') THROW 51301, 'Nama tabel tidak valid.', 1;
+    IF @BucketCount < 8 OR @BucketCount > 1024 SET @BucketCount = 128;
+
+    IF OBJECT_ID('tempdb..#DeltaTargetBuckets') IS NOT NULL DROP TABLE #DeltaTargetBuckets;
+    CREATE TABLE #DeltaTargetBuckets (ThAkdk CHAR(5) NOT NULL, BucketId INT NOT NULL, PRIMARY KEY (ThAkdk, BucketId));
+    INSERT #DeltaTargetBuckets(ThAkdk, BucketId)
+    SELECT DISTINCT
+        CONVERT(CHAR(5), LTRIM(RTRIM(JSON_VALUE([value], '$.thAkdk')))),
+        CONVERT(INT, JSON_VALUE([value], '$.bucketId'))
+    FROM OPENJSON(@TargetBucketsJson)
+    WHERE JSON_VALUE([value], '$.thAkdk') LIKE '[0-9][0-9][0-9][0-9][0-9]';
+
+    DECLARE @backupNims TABLE
+    (
+        ThAkdk CHAR(5) NOT NULL,
+        Nim1 CHAR(9) NOT NULL,
+        BackupRowCount BIGINT NOT NULL,
+        BackupDigest CHAR(64) NOT NULL,
+        PRIMARY KEY (ThAkdk, Nim1)
+    );
+    INSERT @backupNims(ThAkdk, Nim1, BackupRowCount, BackupDigest)
+    SELECT
+        CONVERT(CHAR(5), LTRIM(RTRIM(JSON_VALUE([value], '$.thAkdk')))),
+        CONVERT(CHAR(9), LTRIM(RTRIM(JSON_VALUE([value], '$.nim1')))),
+        CONVERT(BIGINT, JSON_VALUE([value], '$.rowCount')),
+        LOWER(CONVERT(CHAR(64), LTRIM(RTRIM(JSON_VALUE([value], '$.digestHash')))))
+    FROM OPENJSON(@BackupNimsJson)
+    WHERE JSON_VALUE([value], '$.thAkdk') LIKE '[0-9][0-9][0-9][0-9][0-9]'
+      AND LEN(LTRIM(RTRIM(JSON_VALUE([value], '$.nim1')))) = 9;
+
+    IF OBJECT_ID('tempdb..#LiveDeltaNims') IS NOT NULL DROP TABLE #LiveDeltaNims;
+    CREATE TABLE #LiveDeltaNims
+    (
+        ThAkdk CHAR(5) NOT NULL,
+        Nim1 CHAR(9) NOT NULL,
+        LiveRowCount BIGINT NOT NULL,
+        LiveDigest CHAR(64) NOT NULL,
+        PRIMARY KEY (ThAkdk, Nim1)
+    );
+
+    DECLARE @canonicalExpr NVARCHAR(MAX), @keyExpr NVARCHAR(MAX), @prevExpr NVARCHAR(MAX), @fastExpr NVARCHAR(MAX), @sql NVARCHAR(MAX);
+    EXEC dbo.sp_GetCanonicalTableMetadata @cleanTable, 0, @canonicalExpr OUTPUT, @keyExpr OUTPUT, @prevExpr OUTPUT, @fastExpr OUTPUT;
+
+    IF @cleanTable = 'tbio01'
+    BEGIN
+        SET @sql = N'
+            IF OBJECT_ID(''tempdb..#DistinctDeltaTa'') IS NOT NULL DROP TABLE #DistinctDeltaTa;
+            SELECT DISTINCT ThAkdk INTO #DistinctDeltaTa FROM #DeltaTargetBuckets;
+
+            IF OBJECT_ID(''tempdb..#DeltaBucketNims'') IS NOT NULL DROP TABLE #DeltaBucketNims;
+            CREATE TABLE #DeltaBucketNims (ThAkdk CHAR(5) NOT NULL, nim1 CHAR(9) NOT NULL, PRIMARY KEY (ThAkdk, nim1));
+            INSERT #DeltaBucketNims(ThAkdk, nim1)
+            SELECT DISTINCT r.th_akdk, r.nim1 FROM dbo.treg r JOIN #DistinctDeltaTa p ON p.ThAkdk = r.th_akdk
+            UNION
+            SELECT DISTINCT k.th_akdk, k.nim1 FROM dbo.tkrs06 k JOIN #DistinctDeltaTa p ON p.ThAkdk = k.th_akdk
+            UNION
+            SELECT DISTINCT a.th_akdk, a.nim1 FROM dbo.t_absensi14 a JOIN #DistinctDeltaTa p ON p.ThAkdk = a.th_akdk;
+
+            ;WITH FastRows AS (
+                SELECT pn.ThAkdk,
+                       CONVERT(CHAR(9), LTRIM(RTRIM(src.nim1))) AS Nim1,
+                       BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
+                       CHECKSUM(' + @fastExpr + N') AS Cs
+                FROM #DeltaBucketNims pn
+                JOIN dbo.tbio01 src ON src.nim1 = pn.nim1
+                JOIN #DeltaTargetBuckets tb ON tb.ThAkdk = pn.ThAkdk
+                    AND tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
+            )
+            INSERT #LiveDeltaNims(ThAkdk, Nim1, LiveRowCount, LiveDigest)
+            SELECT ThAkdk, Nim1, COUNT_BIG(Bc),
+                LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
+                    CONVERT(VARCHAR(30), COUNT_BIG(Bc)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
+                )), 2))
+            FROM FastRows
+            GROUP BY ThAkdk, Nim1;';
+    END
+    ELSE
+    BEGIN
+        SET @sql = N'
+            ;WITH FastRows AS (
+                SELECT tb.ThAkdk,
+                       CONVERT(CHAR(9), LTRIM(RTRIM(src.nim1))) AS Nim1,
+                       BINARY_CHECKSUM(' + @fastExpr + N') AS Bc,
+                       CHECKSUM(' + @fastExpr + N') AS Cs
+                FROM dbo.' + QUOTENAME(@cleanTable) + N' src
+                JOIN #DeltaTargetBuckets tb ON tb.ThAkdk = src.th_akdk
+                    AND tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
+            )
+            INSERT #LiveDeltaNims(ThAkdk, Nim1, LiveRowCount, LiveDigest)
+            SELECT ThAkdk, Nim1, COUNT_BIG(Bc),
+                LOWER(CONVERT(VARCHAR(64), HASHBYTES(''SHA2_256'', CONCAT(
+                    CONVERT(VARCHAR(30), COUNT_BIG(Bc)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), '':'',
+                    CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
+                )), 2))
+            FROM FastRows
+            GROUP BY ThAkdk, Nim1;';
+    END;
+
+    EXEC sys.sp_executesql @sql, N'@bc INT', @bc = @BucketCount;
+
+    SELECT
+        COALESCE(l.ThAkdk, b.ThAkdk) AS ThAkdk,
+        RTRIM(COALESCE(l.Nim1, b.Nim1)) AS Nim1,
+        CASE
+            WHEN ISNULL(l.LiveRowCount, 0) = 0 AND ISNULL(b.BackupRowCount, 0) > 0 THEN 'DELETE_EXTRA'
+            ELSE 'SYNC'
+        END AS ActionType
+    FROM #LiveDeltaNims l
+    FULL OUTER JOIN @backupNims b
+        ON b.ThAkdk = l.ThAkdk AND b.Nim1 = l.Nim1
+    WHERE ISNULL(l.LiveRowCount, 0) <> ISNULL(b.BackupRowCount, 0)
+       OR ISNULL(l.LiveDigest, '') <> ISNULL(b.BackupDigest, '')
+    ORDER BY ActionType, ThAkdk DESC, Nim1;
+END;
+GO
+
+CREATE OR ALTER PROCEDURE dbo.sp_AgentApplyBackupDeltaNims
+    @ApiKey NVARCHAR(256),
+    @JobId UNIQUEIDENTIFIER,
+    @KeepNimsJson NVARCHAR(MAX),
+    @FullPeriodsJson NVARCHAR(MAX) = '[]'
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF ISJSON(@KeepNimsJson) <> 1 OR ISJSON(ISNULL(@FullPeriodsJson, '[]')) <> 1
+        THROW 51308, 'Payload delta plan tidak valid.', 1;
+
+    DECLARE @agent UNIQUEIDENTIFIER;
+    SELECT @agent = a.AgentId
+    FROM dbo.BackupTransferJob j
+    JOIN dbo.BackupAgentNode a ON a.AgentId = j.AgentId
+    WHERE j.JobId = @JobId
+      AND j.OperationType = 'BACKUP'
+      AND j.Status IN ('CLAIMED', 'TRANSFERRING')
+      AND a.IsPrimary = 1 AND a.IsEnabled = 1 AND a.ApiKeyHash = HASHBYTES('SHA2_256', @ApiKey);
+    IF @agent IS NULL THROW 51104, 'Job atau token tidak valid.', 1;
+
+    DECLARE @keepNims TABLE (Nim1 CHAR(9) PRIMARY KEY);
+    INSERT @keepNims(Nim1)
+    SELECT DISTINCT CONVERT(CHAR(9), LTRIM(RTRIM([value])))
+    FROM OPENJSON(@KeepNimsJson)
+    WHERE LEN(LTRIM(RTRIM([value]))) = 9;
+
+    DECLARE @fullPeriods TABLE (ThAkdk CHAR(5) PRIMARY KEY);
+    INSERT @fullPeriods(ThAkdk)
+    SELECT DISTINCT CONVERT(CHAR(5), LTRIM(RTRIM([value])))
+    FROM OPENJSON(ISNULL(@FullPeriodsJson, '[]'))
+    WHERE LTRIM(RTRIM([value])) LIKE '[0-9][0-9][0-9][0-9][0-9]';
+
+    IF EXISTS (SELECT 1 FROM @fullPeriods)
+    BEGIN
+        INSERT @keepNims(Nim1)
+        SELECT DISTINCT x.nim1
+        FROM (
+            SELECT r.nim1 FROM dbo.treg r JOIN @fullPeriods p ON p.ThAkdk = r.th_akdk
+            UNION
+            SELECT k.nim1 FROM dbo.tkrs06 k JOIN @fullPeriods p ON p.ThAkdk = k.th_akdk
+            UNION
+            SELECT a.nim1 FROM dbo.t_absensi14 a JOIN @fullPeriods p ON p.ThAkdk = a.th_akdk
+        ) x
+        WHERE NOT EXISTS (SELECT 1 FROM @keepNims kn WHERE kn.Nim1 = x.nim1);
+    END;
+
+    BEGIN TRAN;
+    UPDATE s
+    SET s.Status = 'SKIPPED'
+    FROM dbo.BackupTransferJobStudent s
+    WHERE s.JobId = @JobId
+      AND s.Status = 'PENDING'
+      AND NOT EXISTS (SELECT 1 FROM @keepNims kn WHERE kn.Nim1 = s.Nim1);
+
+    DECLARE @pending INT = (SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId = @JobId AND Status = 'PENDING');
+    DECLARE @copied INT = (SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId = @JobId AND Status = 'COPIED');
+    DECLARE @skipped INT = (SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId = @JobId AND Status = 'SKIPPED');
+
+    IF @pending = 0
+    BEGIN
+        UPDATE dbo.BackupTransferJob
+        SET Status = 'SUCCESS',
+            CompletedAt = SYSDATETIME(),
+            LeaseExpiresAt = NULL,
+            ProcessedStudents = @copied,
+            TotalStudents = @copied,
+            ProgressMessage = NULL,
+            ResultMessage = CONCAT(@copied, ' Data Mahasiswa Berhasil Dibackup (', @skipped, ' dilewati karena sudah identik)'),
+            ErrorMessage = NULL
+        WHERE JobId = @JobId;
+    END
+    ELSE
+    BEGIN
+        UPDATE dbo.BackupTransferJob
+        SET Status = 'TRANSFERRING',
+            LeaseExpiresAt = DATEADD(MINUTE, 10, SYSDATETIME()),
+            TotalStudents = @pending + @copied,
+            ProgressMessage = CONCAT('Delta Sync: menyalin ', @pending, ' mahasiswa selisih (', @skipped, ' identik dilewati)...')
+        WHERE JobId = @JobId;
+    END;
+    COMMIT;
+
+    SELECT Status, @pending AS PendingStudents, @copied AS CopiedStudents, @skipped AS SkippedStudents
+    FROM dbo.BackupTransferJob WHERE JobId = @JobId;
+END;
+GO
+
+GRANT EXECUTE ON dbo.sp_AgentCompareBackupBuckets TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_AgentCompareBackupBucketNims TO [IIS APPPOOL\DefaultAppPool];
+GRANT EXECUTE ON dbo.sp_AgentApplyBackupDeltaNims TO [IIS APPPOOL\DefaultAppPool];
 GO
 
 /* ========================================================================== 

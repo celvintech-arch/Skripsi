@@ -14,6 +14,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
 <%@ Import Namespace="System.Data" %>
 <%@ Import Namespace="System.Data.SqlClient" %>
 <%@ Import Namespace="System.IO" %>
+<%@ Import Namespace="System.IO.Compression" %>
 <%@ Import Namespace="System.Globalization" %>
 <%@ Import Namespace="System.Web" %>
 <%@ Import Namespace="System.Web.Script.Serialization" %>
@@ -54,7 +55,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
             If context.Request.ContentLength > 104857600 Then WriteJson(context, 413, New With {.ok = False, .message = "Payload melebihi batas 100 MB."}) : Return
             
             Dim action = If(context.Request.QueryString("action"), "").Trim().ToLowerInvariant()
-            If Array.IndexOf(New String() {"heartbeat", "schema", "claim", "backupbatch", "backupconfirm", "backupmetrics", "restorepush", "restorecomplete", "exportconfirm", "inventory", "jobprogress", "jobfail", "lookupclaim", "lookupcomplete", "sourcecheck", "verifyclaim", "verifyprogress", "verifydigests", "verifybuckets", "verifyrows", "verifypreviews", "verifycomplete"}, action) < 0 Then
+            If Array.IndexOf(New String() {"heartbeat", "schema", "claim", "backupbatch", "backupconfirm", "backupmetrics", "backupdeltascope", "backupdeltabuckets", "backupdeltanims", "backupapplydelta", "restorepush", "restorecomplete", "exportconfirm", "inventory", "jobprogress", "jobfail", "lookupclaim", "lookupcomplete", "sourcecheck", "verifyclaim", "verifyprogress", "verifydigests", "verifybuckets", "verifyrows", "verifypreviews", "verifycomplete"}, action) < 0 Then
                 WriteJson(context, 404, New With {.ok = False, .message = "Endpoint tidak tersedia."}) : Return
             End If
             
@@ -63,9 +64,18 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
             If apiKey.Length < 32 OrElse apiKey.Length > 256 Then Throw New HttpException(401, "Token agent tidak tersedia atau tidak valid.")
 
    Dim payload As String
-   Using reader As New StreamReader(context.Request.InputStream)
-    payload=reader.ReadToEnd()
-   End Using
+   Dim contentEncoding = If(context.Request.Headers("Content-Encoding"), "")
+   If contentEncoding.IndexOf("gzip", StringComparison.OrdinalIgnoreCase) >= 0 Then
+    Using gz As New GZipStream(context.Request.InputStream, CompressionMode.Decompress)
+     Using reader As New StreamReader(gz, System.Text.Encoding.UTF8)
+      payload=reader.ReadToEnd()
+     End Using
+    End Using
+   Else
+    Using reader As New StreamReader(context.Request.InputStream)
+     payload=reader.ReadToEnd()
+    End Using
+   End If
    If payload.Length>104857600 Then Throw New HttpException(413,"Payload melebihi batas 100 MB.")
    Dim body As Dictionary(Of String,Object)
    Try
@@ -85,6 +95,10 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
      Case "backupbatch" : WriteJson(context,200,GetBackupBatch(cn,apiKey,GetValue(body,"jobId"),body))
      Case "backupconfirm" : WriteJson(context,200,ConfirmBackupBatch(cn,apiKey,GetValue(body,"jobId"),body))
      Case "backupmetrics" : WriteJson(context,200,BackupMetrics(cn,apiKey,GetValue(body,"jobId"),body))
+     Case "backupdeltascope" : WriteJson(context,200,GetBackupDeltaScope(cn,apiKey,GetValue(body,"jobId")))
+     Case "backupdeltabuckets" : WriteJson(context,200,CompareBackupBuckets(cn,apiKey,GetValue(body,"jobId"),body))
+     Case "backupdeltanims" : WriteJson(context,200,CompareBackupBucketNims(cn,apiKey,GetValue(body,"jobId"),body))
+     Case "backupapplydelta" : WriteJson(context,200,ApplyBackupDeltaNims(cn,apiKey,GetValue(body,"jobId"),body))
      Case "restorepush" : WriteJson(context,200,RestorePush(cn,apiKey,GetValue(body,"jobId"),body))
      Case "restorecomplete" : WriteJson(context,200,CompleteRestore(cn,apiKey,GetValue(body,"jobId")))
      Case "exportconfirm" : WriteJson(context,200,CompleteExport(cn,apiKey,GetValue(body,"jobId"),body))
@@ -242,7 +256,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
   Dim backupScope=GetBackupScope(cn,apiKey,jobId)
   Dim effectiveBatchSize As Integer = batchSize
   If backupScope.StartsWith("RANGE:",StringComparison.Ordinal) OrElse backupScope.StartsWith("UP_TO:",StringComparison.Ordinal) OrElse backupScope.StartsWith("LIST:",StringComparison.Ordinal) Then
-   effectiveBatchSize = Math.Min(batchSize, 150)
+   effectiveBatchSize = Math.Min(batchSize, 250)
   End If
   Dim nims As New List(Of String)()
   Try
@@ -292,6 +306,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
      currentNims = currentNims.GetRange(0, Math.Max(1, currentNims.Count \ 2))
      Continue Do
     End If
+    Return New RawJsonPayload(testJson)
    Catch ex As InvalidOperationException
     If currentNims.Count > 1 Then
      currentNims = currentNims.GetRange(0, Math.Max(1, currentNims.Count \ 2))
@@ -299,7 +314,6 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
     End If
     Throw
    End Try
-   Return resultObj
   Loop
  End Function
 
@@ -458,65 +472,196 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
   If String.IsNullOrEmpty(statusVal) Then Throw New HttpException(500,"Konfirmasi backup tidak menghasilkan status.")
 
   If String.Equals(statusVal,"SUCCESS",StringComparison.OrdinalIgnoreCase) AndAlso pendingCount=0 Then
-   Try
-    Dim scope = GetBackupScope(cn,apiKey,jobId)
-    Dim resetSql As String = "IF COL_LENGTH('dbo.BackupAgentPeriodInventory','ContentStatus') IS NOT NULL BEGIN " &
-     "UPDATE p SET p.ContentStatus='UNVERIFIED', p.ContentMismatchCount=0, p.ContentVerifiedAt=NULL " &
-     "FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId " &
-     "WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND a.ApiKeyHash=HASHBYTES('SHA2_256',@t)"
-    Dim singleTa As String = ""
-    Using resetCmd As New SqlCommand("",cn)
-     resetCmd.Parameters.Add("@t",SqlDbType.NVarChar,256).Value=apiKey
-     If scope.StartsWith("SINGLE:",StringComparison.Ordinal) Then
-      singleTa = scope.Substring(7).Trim()
-      If IsAcademicPeriod(singleTa) Then
-       resetSql &= " AND p.ThAkdk=@ta"
-       resetCmd.Parameters.Add("@ta",SqlDbType.Char,5).Value=singleTa
-      End If
-     ElseIf scope.StartsWith("UP_TO:",StringComparison.Ordinal) Then
-      Dim endTa = scope.Substring(6).Trim()
-      If IsAcademicPeriod(endTa) Then
-       resetSql &= " AND p.ThAkdk<=@taEnd"
-       resetCmd.Parameters.Add("@taEnd",SqlDbType.Char,5).Value=endTa
-      End If
-     ElseIf scope.StartsWith("RANGE:",StringComparison.Ordinal) Then
-      Dim parts = scope.Substring(6).Split("-"c)
-      If parts.Length=2 AndAlso IsAcademicPeriod(parts(0).Trim()) AndAlso IsAcademicPeriod(parts(1).Trim()) Then
-       resetSql &= " AND p.ThAkdk BETWEEN @taStart AND @taEnd"
-       resetCmd.Parameters.Add("@taStart",SqlDbType.Char,5).Value=parts(0).Trim()
-       resetCmd.Parameters.Add("@taEnd",SqlDbType.Char,5).Value=parts(1).Trim()
-      End If
-     ElseIf scope.StartsWith("LIST:",StringComparison.Ordinal) Then
-      Dim listPeriods As New List(Of String)()
-      For Each rawTa In scope.Substring(5).Split(","c)
-       Dim cleanTa = rawTa.Trim()
-       If IsAcademicPeriod(cleanTa) AndAlso Not listPeriods.Contains(cleanTa) Then listPeriods.Add(cleanTa)
-      Next
-      If listPeriods.Count > 0 Then
-       Dim taParams As New List(Of String)()
-       For i As Integer = 0 To listPeriods.Count - 1
-        Dim pn = "@lta" & i.ToString()
-        taParams.Add(pn)
-        resetCmd.Parameters.Add(pn,SqlDbType.Char,5).Value=listPeriods(i)
-       Next
-       resetSql &= " AND RTRIM(p.ThAkdk) IN (" & String.Join(",",taParams.ToArray()) & ")"
-      End If
-     End If
-     resetSql &= "; END;"
-     resetCmd.CommandText = resetSql
-     resetCmd.ExecuteNonQuery()
-    End Using
-    Using reqCmd As New SqlCommand("dbo.sp_RequestContentVerification",cn)
-     reqCmd.CommandType=CommandType.StoredProcedure
-     reqCmd.Parameters.Add("@ThAkdk",SqlDbType.Char,5).Value=If(IsAcademicPeriod(singleTa),CObj(singleTa),DBNull.Value)
-     reqCmd.Parameters.Add("@RequestedBy",SqlDbType.VarChar,50).Value="AutoAfterSync"
-     reqCmd.ExecuteNonQuery()
-    End Using
-   Catch
-   End Try
+   TriggerPostBackupVerification(cn,apiKey,jobId)
   End If
 
   Return New With {.ok=True,.status=statusVal,.copiedStudents=copiedCount,.pendingStudents=pendingCount}
+ End Function
+
+ Private Sub TriggerPostBackupVerification(cn As SqlConnection,apiKey As String,jobId As Guid)
+  Try
+   Dim scope = GetBackupScope(cn,apiKey,jobId)
+   Dim resetSql As String = "IF COL_LENGTH('dbo.BackupAgentPeriodInventory','ContentStatus') IS NOT NULL BEGIN " &
+    "UPDATE p SET p.ContentStatus='UNVERIFIED', p.ContentMismatchCount=0, p.ContentVerifiedAt=NULL " &
+    "FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId " &
+    "WHERE a.IsPrimary=1 AND a.IsEnabled=1 AND a.ApiKeyHash=HASHBYTES('SHA2_256',@t)"
+   Dim singleTa As String = ""
+   Using resetCmd As New SqlCommand("",cn)
+    resetCmd.Parameters.Add("@t",SqlDbType.NVarChar,256).Value=apiKey
+    If scope.StartsWith("SINGLE:",StringComparison.Ordinal) Then
+     singleTa = scope.Substring(7).Trim()
+     If IsAcademicPeriod(singleTa) Then
+      resetSql &= " AND p.ThAkdk=@ta"
+      resetCmd.Parameters.Add("@ta",SqlDbType.Char,5).Value=singleTa
+     End If
+    ElseIf scope.StartsWith("UP_TO:",StringComparison.Ordinal) Then
+     Dim endTa = scope.Substring(6).Trim()
+     If IsAcademicPeriod(endTa) Then
+      resetSql &= " AND p.ThAkdk<=@taEnd"
+      resetCmd.Parameters.Add("@taEnd",SqlDbType.Char,5).Value=endTa
+     End If
+    ElseIf scope.StartsWith("RANGE:",StringComparison.Ordinal) Then
+     Dim parts = scope.Substring(6).Split("-"c)
+     If parts.Length=2 AndAlso IsAcademicPeriod(parts(0).Trim()) AndAlso IsAcademicPeriod(parts(1).Trim()) Then
+      resetSql &= " AND p.ThAkdk BETWEEN @taStart AND @taEnd"
+      resetCmd.Parameters.Add("@taStart",SqlDbType.Char,5).Value=parts(0).Trim()
+      resetCmd.Parameters.Add("@taEnd",SqlDbType.Char,5).Value=parts(1).Trim()
+     End If
+    ElseIf scope.StartsWith("LIST:",StringComparison.Ordinal) Then
+     Dim listPeriods As New List(Of String)()
+     For Each rawTa In scope.Substring(5).Split(","c)
+      Dim cleanTa = rawTa.Trim()
+      If IsAcademicPeriod(cleanTa) AndAlso Not listPeriods.Contains(cleanTa) Then listPeriods.Add(cleanTa)
+     Next
+     If listPeriods.Count > 0 Then
+      Dim taParams As New List(Of String)()
+      For i As Integer = 0 To listPeriods.Count - 1
+       Dim pn = "@lta" & i.ToString()
+       taParams.Add(pn)
+       resetCmd.Parameters.Add(pn,SqlDbType.Char,5).Value=listPeriods(i)
+      Next
+      resetSql &= " AND RTRIM(p.ThAkdk) IN (" & String.Join(",",taParams.ToArray()) & ")"
+     End If
+    End If
+    resetSql &= "; END;"
+    resetCmd.CommandText = resetSql
+    resetCmd.ExecuteNonQuery()
+   End Using
+   Using reqCmd As New SqlCommand("dbo.sp_RequestContentVerification",cn)
+    reqCmd.CommandType=CommandType.StoredProcedure
+    reqCmd.CommandTimeout=300
+    reqCmd.Parameters.Add("@ThAkdk",SqlDbType.Char,5).Value=If(IsAcademicPeriod(singleTa),CObj(singleTa),DBNull.Value)
+    reqCmd.Parameters.Add("@RequestedBy",SqlDbType.VarChar,50).Value="AutoAfterSync"
+    reqCmd.ExecuteNonQuery()
+   End Using
+  Catch
+  End Try
+ End Sub
+
+ Private Function GetBackupDeltaScope(cn As SqlConnection,apiKey As String,jobText As String) As Object
+  Dim jobId As Guid : If Not Guid.TryParse(jobText,jobId) Then Throw New HttpException(400,"Job tidak valid.")
+  Dim scope = GetBackupScope(cn,apiKey,jobId)
+  Dim selectedTables = GetSelectedJobTables(cn,apiKey,jobId,"BACKUP")
+  Using chkCmd As New SqlCommand("SELECT CASE WHEN OBJECT_ID('dbo.sp_AgentCompareBackupBuckets','P') IS NOT NULL AND OBJECT_ID('dbo.sp_AgentCompareBackupBucketNims','P') IS NOT NULL AND OBJECT_ID('dbo.sp_AgentApplyBackupDeltaNims','P') IS NOT NULL THEN 1 ELSE 0 END",cn)
+   If Convert.ToInt32(chkCmd.ExecuteScalar()) = 0 Then
+    Return New With {.ok=True,.deltaSupported=False}
+   End If
+  End Using
+  Dim periods As New List(Of String)()
+  If scope.StartsWith("SINGLE:",StringComparison.Ordinal) Then
+   Dim ta = scope.Substring(7).Trim()
+   If IsAcademicPeriod(ta) Then periods.Add(ta)
+  ElseIf scope.StartsWith("LIST:",StringComparison.Ordinal) Then
+   For Each rawTa In scope.Substring(5).Split(","c)
+    Dim ta = rawTa.Trim()
+    If IsAcademicPeriod(ta) AndAlso Not periods.Contains(ta) Then periods.Add(ta)
+   Next
+  Else
+   Using pCmd As New SqlCommand("",cn)
+    pCmd.CommandTimeout=300
+    Dim fReg = "SELECT DISTINCT LTRIM(RTRIM(th_akdk)) ThAkdk FROM dbo.treg WHERE 1=1"
+    Dim fKrs = "SELECT DISTINCT LTRIM(RTRIM(th_akdk)) ThAkdk FROM dbo.tkrs06 WHERE 1=1"
+    Dim fAbs = "SELECT DISTINCT LTRIM(RTRIM(th_akdk)) ThAkdk FROM dbo.t_absensi14 WHERE 1=1"
+    AddBackupScopeFilter(pCmd,"treg",scope,fReg)
+    pCmd.Parameters.Clear()
+    AddBackupScopeFilter(pCmd,"treg",scope,fKrs)
+    pCmd.Parameters.Clear()
+    AddBackupScopeFilter(pCmd,"treg",scope,fAbs)
+    pCmd.CommandText="SELECT DISTINCT ThAkdk FROM (" & fReg & " UNION " & fKrs & " UNION " & fAbs & ") x WHERE ThAkdk LIKE '[0-9][0-9][0-9][0-9][0-9]' ORDER BY ThAkdk DESC"
+    Using rd = pCmd.ExecuteReader()
+     While rd.Read() : periods.Add(rd("ThAkdk").ToString().Trim()) : End While
+    End Using
+   End Using
+  End If
+  Return New With {.ok=True,.deltaSupported=True,.backupScope=scope,.periods=periods.ToArray(),.selectedTables=selectedTables.ToArray(),.bucketCount=128,.meta=GetCanonicalHashMetadata(cn)}
+ End Function
+
+ Private Function CompareBackupBuckets(cn As SqlConnection,apiKey As String,jobText As String,body As Dictionary(Of String,Object)) As Object
+  Dim jobId As Guid : If Not Guid.TryParse(jobText,jobId) Then Throw New HttpException(400,"Job tidak valid.")
+  If Not body.ContainsKey("periods") OrElse Not body.ContainsKey("buckets") Then Throw New HttpException(400,"Payload delta bucket tidak lengkap.")
+  Dim bucketCount As Integer = 128, parsedBc As Integer
+  If Integer.TryParse(GetValue(body,"bucketCount"),parsedBc) AndAlso parsedBc >= 8 AndAlso parsedBc <= 1024 Then bucketCount = parsedBc
+  Dim mismatched As New List(Of Dictionary(Of String,Object))()
+  Dim ser = CreateJsonSerializer()
+  Using cmd As New SqlCommand("dbo.sp_AgentCompareBackupBuckets",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.CommandTimeout=600
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   cmd.Parameters.Add("@JobId",SqlDbType.UniqueIdentifier).Value=jobId
+   cmd.Parameters.Add("@BucketCount",SqlDbType.Int).Value=bucketCount
+   cmd.Parameters.Add("@PeriodsJson",SqlDbType.NVarChar,-1).Value=ser.Serialize(body("periods"))
+   cmd.Parameters.Add("@BackupBucketsJson",SqlDbType.NVarChar,-1).Value=ser.Serialize(body("buckets"))
+   Using rd = cmd.ExecuteReader()
+    While rd.Read()
+     Dim row As New Dictionary(Of String,Object)()
+     row("thAkdk")=DbText(rd,"ThAkdk")
+     row("tableName")=DbText(rd,"TableName")
+     row("bucketId")=Convert.ToInt32(rd("BucketId"))
+     row("liveRowCount")=Convert.ToInt64(rd("LiveRowCount"))
+     row("backupRowCount")=Convert.ToInt64(rd("BackupRowCount"))
+     mismatched.Add(row)
+    End While
+   End Using
+  End Using
+  Return New With {.ok=True,.mismatched=mismatched}
+ End Function
+
+ Private Function CompareBackupBucketNims(cn As SqlConnection,apiKey As String,jobText As String,body As Dictionary(Of String,Object)) As Object
+  Dim jobId As Guid : If Not Guid.TryParse(jobText,jobId) Then Throw New HttpException(400,"Job tidak valid.")
+  Dim tableName = GetValue(body,"tableName").Trim().ToLowerInvariant()
+  If Not body.ContainsKey("targetBuckets") OrElse Not body.ContainsKey("backupNims") Then Throw New HttpException(400,"Payload NIM delta tidak lengkap.")
+  Dim bucketCount As Integer = 128, parsedBc As Integer
+  If Integer.TryParse(GetValue(body,"bucketCount"),parsedBc) AndAlso parsedBc >= 8 AndAlso parsedBc <= 1024 Then bucketCount = parsedBc
+  Dim diffRows As New List(Of Dictionary(Of String,Object))()
+  Dim ser = CreateJsonSerializer()
+  Using cmd As New SqlCommand("dbo.sp_AgentCompareBackupBucketNims",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.CommandTimeout=600
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   cmd.Parameters.Add("@JobId",SqlDbType.UniqueIdentifier).Value=jobId
+   cmd.Parameters.Add("@BucketCount",SqlDbType.Int).Value=bucketCount
+   cmd.Parameters.Add("@TableName",SqlDbType.VarChar,30).Value=tableName
+   cmd.Parameters.Add("@TargetBucketsJson",SqlDbType.NVarChar,-1).Value=ser.Serialize(body("targetBuckets"))
+   cmd.Parameters.Add("@BackupNimsJson",SqlDbType.NVarChar,-1).Value=ser.Serialize(body("backupNims"))
+   Using rd = cmd.ExecuteReader()
+    While rd.Read()
+     Dim row As New Dictionary(Of String,Object)()
+     row("thAkdk")=DbText(rd,"ThAkdk")
+     row("nim1")=DbText(rd,"Nim1")
+     row("actionType")=DbText(rd,"ActionType")
+     diffRows.Add(row)
+    End While
+   End Using
+  End Using
+  Return New With {.ok=True,.diffRows=diffRows}
+ End Function
+
+ Private Function ApplyBackupDeltaNims(cn As SqlConnection,apiKey As String,jobText As String,body As Dictionary(Of String,Object)) As Object
+  Dim jobId As Guid : If Not Guid.TryParse(jobText,jobId) Then Throw New HttpException(400,"Job tidak valid.")
+  If Not body.ContainsKey("keepNims") Then Throw New HttpException(400,"Daftar NIM delta tidak tersedia.")
+  Dim ser = CreateJsonSerializer()
+  Dim statusVal As String = "", pendingCount As Integer = 0, copiedCount As Integer = 0, skippedCount As Integer = 0
+  Using cmd As New SqlCommand("dbo.sp_AgentApplyBackupDeltaNims",cn)
+   cmd.CommandType=CommandType.StoredProcedure
+   cmd.CommandTimeout=300
+   cmd.Parameters.Add("@ApiKey",SqlDbType.NVarChar,256).Value=apiKey
+   cmd.Parameters.Add("@JobId",SqlDbType.UniqueIdentifier).Value=jobId
+   cmd.Parameters.Add("@KeepNimsJson",SqlDbType.NVarChar,-1).Value=ser.Serialize(body("keepNims"))
+   cmd.Parameters.Add("@FullPeriodsJson",SqlDbType.NVarChar,-1).Value=If(body.ContainsKey("fullPeriods") AndAlso body("fullPeriods") IsNot Nothing,ser.Serialize(body("fullPeriods")),"[]")
+   Using rd = cmd.ExecuteReader()
+    If rd.Read() Then
+     statusVal=DbText(rd,"Status")
+     pendingCount=Convert.ToInt32(rd("PendingStudents"))
+     copiedCount=Convert.ToInt32(rd("CopiedStudents"))
+     skippedCount=Convert.ToInt32(rd("SkippedStudents"))
+    End If
+   End Using
+  End Using
+  Dim triggerVerify = String.Equals(GetValue(body,"triggerVerify"),"true",StringComparison.OrdinalIgnoreCase)
+  If String.Equals(statusVal,"SUCCESS",StringComparison.OrdinalIgnoreCase) AndAlso pendingCount=0 AndAlso triggerVerify Then
+   TriggerPostBackupVerification(cn,apiKey,jobId)
+  End If
+  Return New With {.ok=True,.status=statusVal,.pendingStudents=pendingCount,.copiedStudents=copiedCount,.skippedStudents=skippedCount}
  End Function
 
  Private Function SyncInventory(cn As SqlConnection,apiKey As String,body As Dictionary(Of String,Object)) As Object
@@ -1107,6 +1252,12 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
  Private Sub WriteApiErrorHeader(context As HttpContext,message As String)
   context.Response.Headers("X-Backup-Error")=Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(If(message,"")))
  End Sub
+ Private NotInheritable Class RawJsonPayload
+  Public ReadOnly Json As String
+  Public Sub New(jsonText As String)
+   Json = If(jsonText, "{}")
+  End Sub
+ End Class
  Private Function CreateJsonSerializer() As JavaScriptSerializer
   Dim serializer As New JavaScriptSerializer()
   serializer.MaxJsonLength=104857600
@@ -1114,6 +1265,23 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
   Return serializer
  End Function
  Private Sub WriteJson(context As HttpContext,statusCode As Integer,value As Object)
-  context.Response.StatusCode=statusCode : context.Response.Write(CreateJsonSerializer().Serialize(value))
+  context.Response.StatusCode=statusCode
+  Dim raw = TryCast(value, RawJsonPayload)
+  Dim jsonText = If(raw IsNot Nothing, raw.Json, CreateJsonSerializer().Serialize(value))
+  Dim acceptEncoding = If(context.Request.Headers("Accept-Encoding"), "")
+  If statusCode = 200 AndAlso jsonText.Length > 1024 AndAlso acceptEncoding.IndexOf("gzip", StringComparison.OrdinalIgnoreCase) >= 0 Then
+   Dim bytes = System.Text.Encoding.UTF8.GetBytes(jsonText)
+   Using ms As New MemoryStream()
+    Using gz As New GZipStream(ms, CompressionMode.Compress, True)
+     gz.Write(bytes, 0, bytes.Length)
+    End Using
+    Dim compressed = ms.ToArray()
+    context.Response.AppendHeader("Content-Encoding", "gzip")
+    context.Response.AppendHeader("Vary", "Accept-Encoding")
+    context.Response.BinaryWrite(compressed)
+   End Using
+   Return
+  End If
+  context.Response.Write(jsonText)
  End Sub
 </script>

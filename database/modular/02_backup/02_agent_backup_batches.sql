@@ -31,10 +31,12 @@ BEGIN
   WHERE j.JobId=@JobId AND j.OperationType='BACKUP' AND j.Status IN('CLAIMED','TRANSFERRING') AND a.IsPrimary=1 AND a.IsEnabled=1 AND a.ApiKeyHash=HASHBYTES('SHA2_256',@ApiKey)) BEGIN ROLLBACK; THROW 51104,'Job atau token tidak valid.',1; END;
  ;WITH n AS(SELECT DISTINCT CONVERT(char(9),[value]) Nim1 FROM OPENJSON(@NimsJson) WHERE LEN(CONVERT(varchar(30),[value]))=9)
  UPDATE s SET Status='COPIED' FROM dbo.BackupTransferJobStudent s JOIN n ON n.Nim1=s.Nim1 WHERE s.JobId=@JobId AND s.Status='PENDING';
- UPDATE dbo.BackupTransferJob SET Status='TRANSFERRING',LeaseExpiresAt=DATEADD(MINUTE,5,SYSDATETIME()),ProcessedStudents=(SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='COPIED') WHERE JobId=@JobId;
+ DECLARE @copied INT=(SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='COPIED');
+ UPDATE dbo.BackupTransferJob SET Status='TRANSFERRING',LeaseExpiresAt=DATEADD(MINUTE,10,SYSDATETIME()),ProcessedStudents=@copied WHERE JobId=@JobId;
  IF NOT EXISTS(SELECT 1 FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='PENDING')
  BEGIN
-   UPDATE dbo.BackupTransferJob SET Status='SUCCESS',CompletedAt=SYSDATETIME(),LeaseExpiresAt=NULL,ProgressMessage=NULL,ResultMessage=COALESCE(ResultMessage,CONCAT(ProcessedStudents,' Data Mahasiswa Berhasil Dibackup')),ErrorMessage=NULL WHERE JobId=@JobId;
+   DECLARE @skipped INT=(SELECT COUNT(*) FROM dbo.BackupTransferJobStudent WHERE JobId=@JobId AND Status='SKIPPED');
+   UPDATE dbo.BackupTransferJob SET Status='SUCCESS',CompletedAt=SYSDATETIME(),LeaseExpiresAt=NULL,ProgressMessage=NULL,TotalStudents=CASE WHEN @skipped>0 THEN @copied ELSE TotalStudents END,ResultMessage=COALESCE(ResultMessage,CONCAT(@copied,' Data Mahasiswa Berhasil Dibackup',CASE WHEN @skipped>0 THEN CONCAT(' (',@skipped,' dilewati karena sudah identik)') ELSE '' END)),ErrorMessage=NULL WHERE JobId=@JobId;
    IF COL_LENGTH('dbo.BackupAgentPeriodInventory','ContentStatus') IS NOT NULL
    BEGIN
     DECLARE @agentId UNIQUEIDENTIFIER,@scopeText NVARCHAR(MAX);

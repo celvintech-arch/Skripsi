@@ -27,11 +27,11 @@ BEGIN
 
  -- Hitung verifikasi data aktif (live) vs data backup untuk periode bersangkutan
  ;WITH LiveAcademicRows AS (
-  SELECT r.th_akdk, r.nim1 FROM dbo.treg r JOIN @items i ON i.ThAkdk = r.th_akdk
+  SELECT DISTINCT r.th_akdk, r.nim1 FROM dbo.treg r JOIN @items i ON i.ThAkdk = r.th_akdk
   UNION
-  SELECT k.th_akdk, k.nim1 FROM dbo.tkrs06 k JOIN @items i ON i.ThAkdk = k.th_akdk
+  SELECT DISTINCT k.th_akdk, k.nim1 FROM dbo.tkrs06 k JOIN @items i ON i.ThAkdk = k.th_akdk
   UNION
-  SELECT a.th_akdk, a.nim1 FROM dbo.t_absensi14 a JOIN @items i ON i.ThAkdk = a.th_akdk
+  SELECT DISTINCT a.th_akdk, a.nim1 FROM dbo.t_absensi14 a JOIN @items i ON i.ThAkdk = a.th_akdk
  ),
  LiveCounts AS (
   SELECT a.th_akdk, COUNT(DISTINCT a.nim1) AS LiveCount

@@ -24,14 +24,47 @@ $allowHttp=if($null -eq $config.AllowHttp){$false}else{[Convert]::ToBoolean($con
 if($apiUri.Scheme -eq 'http' -and -not $allowHttp){throw 'ApiBaseUrl HTTP hanya diizinkan jika AllowHttp=true. Production wajib menggunakan HTTPS.'}
 $script:ApiBaseUrl=$apiUri.AbsoluteUri.TrimEnd('/')
 function Invoke-AgentApi([string]$Action,[hashtable]$Body,[int]$TimeoutSec=120) {
- $headers=@{'X-Backup-Agent-Key'=$script:ApiKey}
+ try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+ $uri=$script:ApiBaseUrl + '/agent.aspx?action=' + $Action
  $jsonBody=($Body | ConvertTo-Json -Compress -Depth 12)
  $utf8Bytes=[Text.Encoding]::UTF8.GetBytes($jsonBody)
- try{return Invoke-RestMethod -Method Post -Uri ($script:ApiBaseUrl + '/agent.aspx?action=' + $Action) -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $utf8Bytes -TimeoutSec $TimeoutSec}
- catch{
+ $req=[System.Net.HttpWebRequest]::Create($uri)
+ $req.Method='POST'
+ $req.Timeout=$TimeoutSec * 1000
+ $req.ReadWriteTimeout=$TimeoutSec * 1000
+ $req.KeepAlive=$true
+ $req.AutomaticDecompression=[System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+ $req.Headers['X-Backup-Agent-Key']=$script:ApiKey
+ $req.Headers['Accept-Encoding']='gzip, deflate'
+ $req.ContentType='application/json; charset=utf-8'
+ if($utf8Bytes.Length -gt 8192){
+  $ms=[System.IO.MemoryStream]::new()
+  $gz=[System.IO.Compression.GZipStream]::new($ms,[System.IO.Compression.CompressionMode]::Compress,$true)
+  $gz.Write($utf8Bytes,0,$utf8Bytes.Length)
+  $gz.Close()
+  $sendBytes=$ms.ToArray()
+  $ms.Dispose()
+  $req.Headers['Content-Encoding']='gzip'
+ }else{
+  $sendBytes=$utf8Bytes
+ }
+ $req.ContentLength=$sendBytes.Length
+ $reqStream=$req.GetRequestStream()
+ try{$reqStream.Write($sendBytes,0,$sendBytes.Length)}finally{$reqStream.Close()}
+ try{
+  $resp=$req.GetResponse()
+  try{
+   $sr=[System.IO.StreamReader]::new($resp.GetResponseStream(),[Text.Encoding]::UTF8)
+   try{$respText=$sr.ReadToEnd()}finally{$sr.Close()}
+   if([string]::IsNullOrWhiteSpace($respText)){return $null}
+   return ($respText | ConvertFrom-Json)
+  }finally{$resp.Close()}
+ }catch [System.Net.WebException]{
   $message=$_.Exception.Message;$response=$_.Exception.Response
   if($null -ne $response){try{$encoded=[string]$response.Headers["X-Backup-Error"];if(-not [string]::IsNullOrWhiteSpace($encoded)){$message=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))};$stream=$response.GetResponseStream();if($null -ne $stream){$reader=[IO.StreamReader]::new($stream);$detail=$reader.ReadToEnd();$reader.Dispose();if(-not [string]::IsNullOrWhiteSpace($detail)){$message+=" | "+$detail}}}catch{}}
   throw ('API '+$Action+' gagal: '+$message)
+ }catch{
+  throw ('API '+$Action+' gagal: '+$_.Exception.Message)
  }
 }
 function Quote-Id([string]$Name) { '[' + $Name.Replace(']',']]') + ']' }
@@ -494,6 +527,361 @@ function Process-ExportJob($claim,$database) {
  $confirm=Invoke-AgentApi 'exportconfirm' @{databaseReady=$database.Ready;message='Ekspor database selesai';jobId=[string]$claim.jobId;fileName=$file.Name;sizeBytes=$file.Length}
  Write-AgentLog ('Ekspor job '+$claim.jobId+' selesai: '+$backupPath+' | '+$file.Length+' bytes | RESTORE VERIFYONLY berhasil')
 }
+function Get-LocalPeriodsMatchingScope([string]$ScopeText) {
+ $allLocal = [Collections.Generic.List[string]]::new()
+ $cn = [System.Data.SqlClient.SqlConnection]::new((Get-LocalConnectionString))
+ $cn.Open()
+ try {
+  foreach ($ta in (Get-BackupPeriodsList $cn '')) {
+   [void]$allLocal.Add($ta)
+  }
+ } finally { $cn.Close() }
+ $s = ([string]$ScopeText).Trim().ToUpperInvariant()
+ if ([string]::IsNullOrWhiteSpace($s)) { return ,$allLocal.ToArray() }
+ $matched = [Collections.Generic.List[string]]::new()
+ if ($s.StartsWith('SINGLE:')) {
+  $targetTa = $s.Substring(7).Trim()
+  if ($targetTa -match '^\d{5}$') { [void]$matched.Add($targetTa) }
+ } elseif ($s.StartsWith('UP_TO:')) {
+  $endTa = $s.Substring(6).Trim()
+  foreach ($ta in $allLocal) { if ($ta -le $endTa) { [void]$matched.Add($ta) } }
+ } elseif ($s.StartsWith('RANGE:')) {
+  $parts = $s.Substring(6).Split('-')
+  if ($parts.Length -eq 2) {
+   $startTa = $parts[0].Trim(); $endTa = $parts[1].Trim()
+   foreach ($ta in $allLocal) { if ($ta -ge $startTa -and $ta -le $endTa) { [void]$matched.Add($ta) } }
+  }
+ } elseif ($s.StartsWith('LIST:')) {
+  foreach ($rawTa in $s.Substring(5).Split(',')) {
+   $cleanTa = $rawTa.Trim()
+   if ($cleanTa -match '^\d{5}$' -and -not $matched.Contains($cleanTa)) { [void]$matched.Add($cleanTa) }
+  }
+ }
+ return ,$matched.ToArray()
+}
+function Get-BackupMultiPeriodBuckets([System.Data.SqlClient.SqlConnection]$Cn, [string[]]$Periods, [string[]]$TableNames, $Meta, [int]$BucketCount) {
+ $buckets = [Collections.Generic.List[object]]::new()
+ if ($Periods.Count -eq 0 -or $TableNames.Count -eq 0) { return ,$buckets.ToArray() }
+ $setupCmd = $Cn.CreateCommand(); $setupCmd.CommandTimeout = 120
+ $setupCmd.CommandText = "IF OBJECT_ID('tempdb..#DeltaLocalPeriods') IS NOT NULL DROP TABLE #DeltaLocalPeriods; CREATE TABLE #DeltaLocalPeriods (ThAkdk CHAR(5) NOT NULL PRIMARY KEY);"
+ [void]$setupCmd.ExecuteNonQuery()
+ $pTable = [System.Data.DataTable]::new()
+ [void]$pTable.Columns.Add('ThAkdk', [string])
+ foreach ($p in $Periods) { [void]$pTable.Rows.Add($p) }
+ $pBulk = [System.Data.SqlClient.SqlBulkCopy]::new($Cn)
+ try { $pBulk.DestinationTableName = '#DeltaLocalPeriods'; $pBulk.BatchSize = $pTable.Rows.Count; [void]$pBulk.ColumnMappings.Add('ThAkdk', 'ThAkdk'); $pBulk.WriteToServer($pTable) } finally { $pBulk.Close() }
+
+ foreach ($tbl in $TableNames) {
+  $tMeta = $Meta.$tbl
+  if ($null -eq $tMeta) { continue }
+  $fastExpr = if (-not [string]::IsNullOrWhiteSpace([string]$tMeta.fastChecksumExpr)) { [string]$tMeta.fastChecksumExpr } else { [string]$tMeta.canonicalExpr }
+  $backupTable = $tbl + '_backup'
+  $chk = $Cn.CreateCommand()
+  $chk.CommandText = "SELECT CASE WHEN OBJECT_ID(@tbl,'U') IS NULL THEN 0 ELSE 1 END"
+  [void]$chk.Parameters.Add('@tbl', [System.Data.SqlDbType]::NVarChar, 128); $chk.Parameters['@tbl'].Value = "dbo.$backupTable"
+  if ([int]$chk.ExecuteScalar() -eq 0) { continue }
+
+  if ($tbl -eq 'tbio01') {
+   $sql = @"
+IF OBJECT_ID('tempdb..#DeltaLocalPeriodNims') IS NOT NULL DROP TABLE #DeltaLocalPeriodNims;
+CREATE TABLE #DeltaLocalPeriodNims (ThAkdk CHAR(5) NOT NULL, nim1 CHAR(9) NOT NULL, PRIMARY KEY (ThAkdk, nim1));
+INSERT #DeltaLocalPeriodNims(ThAkdk, nim1)
+SELECT DISTINCT p.ThAkdk, r.nim1 FROM dbo.treg_backup r JOIN #DeltaLocalPeriods p ON p.ThAkdk = r.th_akdk
+UNION
+SELECT DISTINCT p.ThAkdk, k.nim1 FROM dbo.tkrs06_backup k JOIN #DeltaLocalPeriods p ON p.ThAkdk = k.th_akdk
+UNION
+SELECT DISTINCT p.ThAkdk, a.nim1 FROM dbo.t_absensi14_backup a JOIN #DeltaLocalPeriods p ON p.ThAkdk = a.th_akdk;
+
+;WITH FastRows AS (
+ SELECT pn.ThAkdk,
+  CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
+  BINARY_CHECKSUM($fastExpr) AS Bc,
+  CHECKSUM($fastExpr) AS Cs
+ FROM #DeltaLocalPeriodNims pn
+ JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
+)
+SELECT ThAkdk, BucketId, COUNT_BIG(Bc) AS RowCnt,
+ LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+  CONVERT(VARCHAR(30), COUNT_BIG(Bc)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
+ )), 2)) AS DigestHash
+FROM FastRows
+GROUP BY ThAkdk, BucketId;
+"@
+  } else {
+   $sql = @"
+;WITH FastRows AS (
+ SELECT p.ThAkdk,
+  CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc) AS BucketId,
+  BINARY_CHECKSUM($fastExpr) AS Bc,
+  CHECKSUM($fastExpr) AS Cs
+ FROM dbo.[$backupTable] src
+ JOIN #DeltaLocalPeriods p ON p.ThAkdk = src.th_akdk
+)
+SELECT ThAkdk, BucketId, COUNT_BIG(Bc) AS RowCnt,
+ LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+  CONVERT(VARCHAR(30), COUNT_BIG(Bc)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
+ )), 2)) AS DigestHash
+FROM FastRows
+GROUP BY ThAkdk, BucketId;
+"@
+  }
+  $cmd = $Cn.CreateCommand(); $cmd.CommandTimeout = 900; $cmd.CommandText = $sql
+  [void]$cmd.Parameters.Add('@bc', [System.Data.SqlDbType]::Int); $cmd.Parameters['@bc'].Value = $BucketCount
+  $rd = $cmd.ExecuteReader()
+  try {
+   while ($rd.Read()) {
+    [void]$buckets.Add([pscustomobject]@{
+     thAkdk     = ([string]$rd['ThAkdk']).Trim()
+     tableName  = $tbl
+     bucketId   = [int]$rd['BucketId']
+     rowCount   = [int64]$rd['RowCnt']
+     digestHash = [string]$rd['DigestHash']
+    })
+   }
+  } finally { $rd.Close() }
+ }
+ return ,$buckets.ToArray()
+}
+function Get-BackupBucketNimDigests([System.Data.SqlClient.SqlConnection]$Cn, [string]$TableName, $TargetPairs, [string]$FastChecksumExpr, [int]$BucketCount) {
+ $rows = [Collections.Generic.List[object]]::new()
+ if ($null -eq $TargetPairs -or @($TargetPairs).Count -eq 0) { return ,$rows.ToArray() }
+ $backupTable = $TableName + '_backup'
+ $chk = $Cn.CreateCommand()
+ $chk.CommandText = "SELECT CASE WHEN OBJECT_ID(@tbl,'U') IS NULL THEN 0 ELSE 1 END"
+ [void]$chk.Parameters.Add('@tbl', [System.Data.SqlDbType]::NVarChar, 128); $chk.Parameters['@tbl'].Value = "dbo.$backupTable"
+ if ([int]$chk.ExecuteScalar() -eq 0) { return ,$rows.ToArray() }
+
+ $setupCmd = $Cn.CreateCommand(); $setupCmd.CommandTimeout = 120
+ $setupCmd.CommandText = "IF OBJECT_ID('tempdb..#DeltaLocalTargetBuckets') IS NOT NULL DROP TABLE #DeltaLocalTargetBuckets; CREATE TABLE #DeltaLocalTargetBuckets (ThAkdk CHAR(5) NOT NULL, BucketId INT NOT NULL, PRIMARY KEY (ThAkdk, BucketId));"
+ [void]$setupCmd.ExecuteNonQuery()
+ $bTable = [System.Data.DataTable]::new()
+ [void]$bTable.Columns.Add('ThAkdk', [string]); [void]$bTable.Columns.Add('BucketId', [int])
+ $seenPair = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+ foreach ($tp in @($TargetPairs)) {
+  $key = ([string]$tp.thAkdk) + '|' + ([int]$tp.bucketId)
+  if ($seenPair.Add($key)) { [void]$bTable.Rows.Add([string]$tp.thAkdk, [int]$tp.bucketId) }
+ }
+ $bBulk = [System.Data.SqlClient.SqlBulkCopy]::new($Cn)
+ try { $bBulk.DestinationTableName = '#DeltaLocalTargetBuckets'; $bBulk.BatchSize = $bTable.Rows.Count; [void]$bBulk.ColumnMappings.Add('ThAkdk', 'ThAkdk'); [void]$bBulk.ColumnMappings.Add('BucketId', 'BucketId'); $bBulk.WriteToServer($bTable) } finally { $bBulk.Close() }
+
+ if ($TableName -eq 'tbio01') {
+  $sql = @"
+IF OBJECT_ID('tempdb..#DeltaDistinctTa') IS NOT NULL DROP TABLE #DeltaDistinctTa;
+SELECT DISTINCT ThAkdk INTO #DeltaDistinctTa FROM #DeltaLocalTargetBuckets;
+IF OBJECT_ID('tempdb..#DeltaLocalBucketNims') IS NOT NULL DROP TABLE #DeltaLocalBucketNims;
+CREATE TABLE #DeltaLocalBucketNims (ThAkdk CHAR(5) NOT NULL, nim1 CHAR(9) NOT NULL, PRIMARY KEY (ThAkdk, nim1));
+INSERT #DeltaLocalBucketNims(ThAkdk, nim1)
+SELECT DISTINCT p.ThAkdk, r.nim1 FROM dbo.treg_backup r JOIN #DeltaDistinctTa p ON p.ThAkdk = r.th_akdk
+UNION
+SELECT DISTINCT p.ThAkdk, k.nim1 FROM dbo.tkrs06_backup k JOIN #DeltaDistinctTa p ON p.ThAkdk = k.th_akdk
+UNION
+SELECT DISTINCT p.ThAkdk, a.nim1 FROM dbo.t_absensi14_backup a JOIN #DeltaDistinctTa p ON p.ThAkdk = a.th_akdk;
+
+;WITH FastRows AS (
+ SELECT pn.ThAkdk,
+  CONVERT(CHAR(9), LTRIM(RTRIM(src.nim1))) AS Nim1,
+  BINARY_CHECKSUM($FastChecksumExpr) AS Bc,
+  CHECKSUM($FastChecksumExpr) AS Cs
+ FROM #DeltaLocalBucketNims pn
+ JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
+ JOIN #DeltaLocalTargetBuckets tb ON tb.ThAkdk = pn.ThAkdk
+  AND tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
+)
+SELECT ThAkdk, RTRIM(Nim1) AS Nim1, COUNT_BIG(Bc) AS RowCnt,
+ LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+  CONVERT(VARCHAR(30), COUNT_BIG(Bc)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
+ )), 2)) AS DigestHash
+FROM FastRows
+GROUP BY ThAkdk, Nim1;
+"@
+ } else {
+  $sql = @"
+;WITH FastRows AS (
+ SELECT tb.ThAkdk,
+  CONVERT(CHAR(9), LTRIM(RTRIM(src.nim1))) AS Nim1,
+  BINARY_CHECKSUM($FastChecksumExpr) AS Bc,
+  CHECKSUM($FastChecksumExpr) AS Cs
+ FROM dbo.[$backupTable] src
+ JOIN #DeltaLocalTargetBuckets tb ON tb.ThAkdk = src.th_akdk
+  AND tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
+)
+SELECT ThAkdk, RTRIM(Nim1) AS Nim1, COUNT_BIG(Bc) AS RowCnt,
+ LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+  CONVERT(VARCHAR(30), COUNT_BIG(Bc)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Bc), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Bc)), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(Cs), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, Cs)), 0))
+ )), 2)) AS DigestHash
+FROM FastRows
+GROUP BY ThAkdk, Nim1;
+"@
+ }
+ $cmd = $Cn.CreateCommand(); $cmd.CommandTimeout = 600; $cmd.CommandText = $sql
+ [void]$cmd.Parameters.Add('@bc', [System.Data.SqlDbType]::Int); $cmd.Parameters['@bc'].Value = $BucketCount
+ $rd = $cmd.ExecuteReader()
+ try {
+  while ($rd.Read()) {
+   [void]$rows.Add([pscustomobject]@{
+    thAkdk     = ([string]$rd['ThAkdk']).Trim()
+    nim1       = ([string]$rd['Nim1']).Trim()
+    rowCount   = [int64]$rd['RowCnt']
+    digestHash = [string]$rd['DigestHash']
+   })
+  }
+ } finally { $rd.Close() }
+ return ,$rows.ToArray()
+}
+function Remove-BackupExtraPeriodNims([System.Data.SqlClient.SqlConnection]$Cn, $ExtraItemsByTable) {
+ if ($null -eq $ExtraItemsByTable -or $ExtraItemsByTable.Count -eq 0) { return 0 }
+ $deletedTotal = 0
+ $tx = $Cn.BeginTransaction()
+ try {
+  foreach ($tbl in $ExtraItemsByTable.Keys) {
+   if ($tbl -notin @('treg', 'tkrs06', 't_absensi14')) { continue }
+   $items = @($ExtraItemsByTable[$tbl])
+   if ($items.Count -eq 0) { continue }
+   $backupTable = $tbl + '_backup'
+   $setup = $Cn.CreateCommand(); $setup.Transaction = $tx; $setup.CommandTimeout = 120
+   $setup.CommandText = "IF OBJECT_ID('tempdb..#DeltaExtraDelete') IS NOT NULL DROP TABLE #DeltaExtraDelete; CREATE TABLE #DeltaExtraDelete (ThAkdk CHAR(5) NOT NULL, Nim1 CHAR(9) NOT NULL, PRIMARY KEY (ThAkdk, Nim1));"
+   [void]$setup.ExecuteNonQuery()
+   $dt = [System.Data.DataTable]::new()
+   [void]$dt.Columns.Add('ThAkdk', [string]); [void]$dt.Columns.Add('Nim1', [string])
+   $seenDel = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+   foreach ($it in $items) {
+    $k = $it.thAkdk + '|' + $it.nim1
+    if ($seenDel.Add($k)) { [void]$dt.Rows.Add($it.thAkdk, $it.nim1) }
+   }
+   $bulk = [System.Data.SqlClient.SqlBulkCopy]::new($Cn, [System.Data.SqlClient.SqlBulkCopyOptions]::TableLock, $tx)
+   try { $bulk.DestinationTableName = '#DeltaExtraDelete'; $bulk.BatchSize = $dt.Rows.Count; [void]$bulk.ColumnMappings.Add('ThAkdk', 'ThAkdk'); [void]$bulk.ColumnMappings.Add('Nim1', 'Nim1'); $bulk.WriteToServer($dt) } finally { $bulk.Close() }
+   $del = $Cn.CreateCommand(); $del.Transaction = $tx; $del.CommandTimeout = 600
+   $del.CommandText = "DELETE target FROM dbo.$(Quote-Id $backupTable) target JOIN #DeltaExtraDelete ex ON ex.ThAkdk = target.th_akdk AND ex.Nim1 = target.nim1;"
+   $deletedTotal += [int]$del.ExecuteNonQuery()
+  }
+  $tx.Commit()
+  return $deletedTotal
+ } catch {
+  try { $tx.Rollback() } catch {}
+  throw
+ }
+}
+function Invoke-BackupDeltaPlan($claim, $database) {
+ if (-not [string]::IsNullOrWhiteSpace([string]$claim.studentNim) -or $database.BioRows -le 0) { return $null }
+ try {
+  $scopeInfo = Invoke-AgentApi 'backupdeltascope' @{ databaseReady = $database.Ready; message = 'Mempersiapkan Delta Sync'; jobId = [string]$claim.jobId } 120
+  if (-not [bool]$scopeInfo.deltaSupported) { return $null }
+  $periodSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($p in @($scopeInfo.periods)) { if (-not [string]::IsNullOrWhiteSpace([string]$p)) { [void]$periodSet.Add(([string]$p).Trim()) } }
+  foreach ($p in (Get-LocalPeriodsMatchingScope ([string]$scopeInfo.backupScope))) { if (-not [string]::IsNullOrWhiteSpace([string]$p)) { [void]$periodSet.Add(([string]$p).Trim()) } }
+  if ($periodSet.Count -eq 0) { return $null }
+  $allPeriods = @($periodSet | Sort-Object -Descending)
+  $tableNames = @($scopeInfo.selectedTables | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ -ne '' })
+  $bucketCount = if ($scopeInfo.bucketCount) { [int]$scopeInfo.bucketCount } else { 128 }
+  $meta = $scopeInfo.meta
+
+  if (-not (Update-JobProgress $claim 'Delta Sync: membandingkan ringkasan bucket backup vs aktif' 0 0)) { return [pscustomobject]@{ status = 'CANCELLED' } }
+  $cn = [System.Data.SqlClient.SqlConnection]::new((Get-LocalConnectionString))
+  $cn.Open()
+  try {
+   $localBuckets = Get-BackupMultiPeriodBuckets $cn $allPeriods $tableNames $meta $bucketCount
+   $backupRowsByPeriod = @{}
+   $backupLiveBucketByPeriod = @{}
+   foreach ($p in $allPeriods) { $backupRowsByPeriod[$p] = 0L }
+   foreach ($b in $localBuckets) { $backupRowsByPeriod[$b.thAkdk] = [int64]$backupRowsByPeriod[$b.thAkdk] + [int64]$b.rowCount }
+
+   $bktResult = Invoke-AgentApi 'backupdeltabuckets' @{ databaseReady = $database.Ready; message = 'Delta Sync bucket'; jobId = [string]$claim.jobId; bucketCount = $bucketCount; periods = @($allPeriods); buckets = @($localBuckets) } 600
+   $mismatched = @($bktResult.mismatched)
+   if ($mismatched.Count -eq 0) {
+    $applyEmpty = Invoke-AgentApi 'backupapplydelta' @{ databaseReady = $database.Ready; jobId = [string]$claim.jobId; keepNims = @(); fullPeriods = @(); triggerVerify = $false } 300
+    Write-AgentLog ('Delta Sync job ' + $claim.jobId + ': seluruh ' + $applyEmpty.skippedStudents + ' mahasiswa sudah identik.')
+    return $applyEmpty
+   }
+
+   $mismatchBucketsByPeriod = @{}
+   $liveBucketsByPeriod = @{}
+   foreach ($p in $allPeriods) { $mismatchBucketsByPeriod[$p] = 0; $liveBucketsByPeriod[$p] = 0 }
+   foreach ($m in $mismatched) {
+    $mTa = [string]$m.thAkdk
+    if (-not $mismatchBucketsByPeriod.ContainsKey($mTa)) { $mismatchBucketsByPeriod[$mTa] = 0 }
+    $mismatchBucketsByPeriod[$mTa] += 1
+   }
+   $fullPeriods = [Collections.Generic.List[string]]::new()
+   $fullPeriodSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+   foreach ($p in $allPeriods) {
+    $bRows = [int64]$backupRowsByPeriod[$p]
+    $totalPossibleBuckets = [Math]::Max(1, $bucketCount * $tableNames.Count)
+    if ($bRows -eq 0 -or $mismatchBucketsByPeriod[$p] -gt [int]([Math]::Floor($totalPossibleBuckets * 0.80))) {
+     [void]$fullPeriods.Add($p)
+     [void]$fullPeriodSet.Add($p)
+    }
+   }
+
+   $deltaByTable = @{}
+   foreach ($m in $mismatched) {
+    $mTa = [string]$m.thAkdk
+    if ($fullPeriodSet.Contains($mTa)) { continue }
+    $mTbl = ([string]$m.tableName).Trim().ToLowerInvariant()
+    if (-not $deltaByTable.ContainsKey($mTbl)) { $deltaByTable[$mTbl] = [Collections.Generic.List[object]]::new() }
+    [void]$deltaByTable[$mTbl].Add([pscustomobject]@{ thAkdk = $mTa; bucketId = [int]$m.bucketId })
+   }
+
+   $keepNimSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+   $extraByTable = @{}
+   $deltaChunkSize = 32
+   foreach ($tbl in $deltaByTable.Keys) {
+    $tMeta = $meta.$tbl
+    if ($null -eq $tMeta) { continue }
+    $fastExpr = if (-not [string]::IsNullOrWhiteSpace([string]$tMeta.fastChecksumExpr)) { [string]$tMeta.fastChecksumExpr } else { [string]$tMeta.canonicalExpr }
+    $pairs = @($deltaByTable[$tbl])
+    for ($idx = 0; $idx -lt $pairs.Count; $idx += $deltaChunkSize) {
+     $endIdx = [Math]::Min($pairs.Count - 1, $idx + $deltaChunkSize - 1)
+     $chunkPairs = @($pairs[$idx..$endIdx])
+     $localNimDigests = Get-BackupBucketNimDigests $cn $tbl $chunkPairs $fastExpr $bucketCount
+     $nimResp = Invoke-AgentApi 'backupdeltanims' @{ databaseReady = $database.Ready; jobId = [string]$claim.jobId; bucketCount = $bucketCount; tableName = $tbl; targetBuckets = @($chunkPairs); backupNims = @($localNimDigests) } 600
+     foreach ($dRow in @($nimResp.diffRows)) {
+      $dNim = ([string]$dRow.nim1).Trim()
+      $dAct = ([string]$dRow.actionType).Trim().ToUpperInvariant()
+      $dTa = ([string]$dRow.thAkdk).Trim()
+      if ($dAct -eq 'DELETE_EXTRA') {
+       if ($tbl -in @('treg', 'tkrs06', 't_absensi14') -and $dNim.Length -eq 9) {
+        if (-not $extraByTable.ContainsKey($tbl)) { $extraByTable[$tbl] = [Collections.Generic.List[object]]::new() }
+        [void]$extraByTable[$tbl].Add([pscustomobject]@{ thAkdk = $dTa; nim1 = $dNim })
+       }
+      } elseif ($dNim.Length -eq 9) {
+       [void]$keepNimSet.Add($dNim)
+      }
+     }
+    }
+   }
+
+   $deletedExtraCount = Remove-BackupExtraPeriodNims $cn $extraByTable
+   if ($deletedExtraCount -gt 0) {
+    Write-AgentLog ('Delta Sync job ' + $claim.jobId + ': menghapus ' + $deletedExtraCount + ' baris ekstra di database backup.')
+   }
+   $keepNimsArr = @($keepNimSet)
+   $applyRes = Invoke-AgentApi 'backupapplydelta' @{ databaseReady = $database.Ready; jobId = [string]$claim.jobId; keepNims = @($keepNimsArr); fullPeriods = @($fullPeriods); triggerVerify = ($deletedExtraCount -gt 0) } 300
+   Write-AgentLog ('Delta Sync job ' + $claim.jobId + ': ' + $applyRes.pendingStudents + ' mahasiswa selisih akan disalin, ' + $applyRes.skippedStudents + ' mahasiswa identik dilewati.')
+   return $applyRes
+  } finally {
+   $cn.Close()
+  }
+ } catch {
+  Write-AgentLog ('Peringatan Delta Sync dilewati (lanjut sinkronisasi penuh): ' + $_.Exception.Message)
+  return $null
+ }
+}
 function Process-BackupJobs($schema,$database) {
  $claim=Invoke-AgentApi 'claim' @{databaseReady=$database.Ready;message=$database.Message};if(-not $claim.hasJob){return}
  try{
@@ -507,6 +895,19 @@ function Process-BackupJobs($schema,$database) {
   if($null -eq $schema){$schema=Get-BackupSchema}
   $baseline=$null
   try{$baseline=Invoke-AgentApi 'backupmetrics' @{databaseReady=$database.Ready;message='Mengambil baseline sebelum backup';phase='baseline';jobId=[string]$claim.jobId}}catch{Write-AgentLog ('Peringatan: baseline job '+$claim.jobId+' tidak tercatat: '+$_.Exception.Message)}
+  $deltaResult = Invoke-BackupDeltaPlan $claim $database
+  if ($null -ne $deltaResult -and [string]$deltaResult.status -eq 'CANCELLED') { return }
+  if ($null -ne $deltaResult -and [string]$deltaResult.status -eq 'SUCCESS' -and [int]$deltaResult.pendingStudents -eq 0) {
+   try{[void](Invoke-AgentApi 'inventory' @{databaseReady=$database.Ready;message='Memperbarui inventaris setelah Delta Sync';periods=(Get-PeriodInventory)});Write-AgentLog ('Inventaris backup berhasil disinkronkan setelah Delta Sync '+$claim.jobId)}catch{Write-AgentLog ('Peringatan: gagal sinkronisasi inventaris setelah Delta Sync: '+$_.Exception.Message)}
+   if($null -ne $baseline){
+    try{
+     $after=Test-BackupDatabase
+     [void](Invoke-AgentApi 'backupmetrics' @{databaseReady=$after.Ready;message='Menyimpan perbandingan sebelum dan sesudah backup';phase='complete';jobId=[string]$claim.jobId;liveBioBefore=[int64]$baseline.bioRows;liveRegBefore=[int64]$baseline.regRows;liveKrsBefore=[int64]$baseline.krsRows;liveAbsBefore=[int64]$baseline.absRows;liveSizeBefore=[double]$baseline.sizeMb;arcBioBefore=[int64]$database.BioRows;arcRegBefore=[int64]$database.RegRows;arcKrsBefore=[int64]$database.KrsRows;arcAbsBefore=[int64]$database.AbsRows;arcSizeBefore=[double]$database.SizeMb;arcBioAfter=[int64]$after.BioRows;arcRegAfter=[int64]$after.RegRows;arcKrsAfter=[int64]$after.KrsRows;arcAbsAfter=[int64]$after.AbsRows;arcSizeAfter=[double]$after.SizeMb})
+    }catch{Write-AgentLog ('Peringatan: snapshot job '+$claim.jobId+' tidak tersimpan: '+$_.Exception.Message)}
+   }
+   return
+  }
+  $confirm=$null
   do{
    $batch=Invoke-AgentApi 'backupbatch' @{databaseReady=$database.Ready;message='Proses Backup';jobId=[string]$claim.jobId;batchSize=$script:BackupBatchSize} 300
    if(@($batch.nims).Count -eq 0){break}
@@ -516,7 +917,7 @@ function Process-BackupJobs($schema,$database) {
    $confirm=Invoke-AgentApi 'backupconfirm' @{databaseReady=$database.Ready;message='Proses Backup';jobId=[string]$claim.jobId;nims=@($batch.nims)} 300
    Write-AgentLog ('Backup job '+$claim.jobId+': '+$confirm.status+'; tersalin '+$confirm.copiedStudents+' mahasiswa.')
   }while([int]$confirm.pendingStudents -gt 0)
-  if([string]$confirm.status -eq 'SUCCESS'){
+  if($null -ne $confirm -and [string]$confirm.status -eq 'SUCCESS'){
    try{[void](Invoke-AgentApi 'inventory' @{databaseReady=$database.Ready;message='Memperbarui inventaris setelah backup';periods=(Get-PeriodInventory)});Write-AgentLog ('Inventaris backup berhasil disinkronkan setelah job '+$claim.jobId)}catch{Write-AgentLog ('Peringatan: gagal sinkronisasi inventaris setelah backup: '+$_.Exception.Message)}
    if($null -ne $baseline){
     try{
@@ -555,6 +956,102 @@ ORDER BY ThAkdk DESC;
   while ($rd.Read()) { [void]$list.Add([string]$rd['ThAkdk']) }
  } finally { $rd.Close() }
  return ,$list.ToArray()
+}
+function Get-BackupMultiPeriodDigests([System.Data.SqlClient.SqlConnection]$Cn, [string[]]$ChunkPeriods, $Meta) {
+ $digests = [Collections.Generic.List[object]]::new()
+ if ($null -eq $ChunkPeriods -or $ChunkPeriods.Count -eq 0) { return ,$digests.ToArray() }
+ $setupCmd = $Cn.CreateCommand(); $setupCmd.CommandTimeout = 120
+ $setupCmd.CommandText = "IF OBJECT_ID('tempdb..#TargetL1Periods') IS NOT NULL DROP TABLE #TargetL1Periods; CREATE TABLE #TargetL1Periods (ThAkdk CHAR(5) NOT NULL PRIMARY KEY);"
+ [void]$setupCmd.ExecuteNonQuery()
+ $pTable = [System.Data.DataTable]::new()
+ [void]$pTable.Columns.Add('ThAkdk', [string])
+ foreach ($p in $ChunkPeriods) { [void]$pTable.Rows.Add($p) }
+ $pBulk = [System.Data.SqlClient.SqlBulkCopy]::new($Cn)
+ try { $pBulk.DestinationTableName = '#TargetL1Periods'; $pBulk.BatchSize = $pTable.Rows.Count; [void]$pBulk.ColumnMappings.Add('ThAkdk', 'ThAkdk'); $pBulk.WriteToServer($pTable) } finally { $pBulk.Close() }
+
+ $emptyDigest = 'd77147e7dc24992c252304a2dd7c3711df4613f9f6875760b0b6a29300d4a37e'
+ foreach ($tbl in @('tbio01', 'treg', 'tkrs06', 't_absensi14')) {
+  $tMeta = $Meta.$tbl
+  if ($null -eq $tMeta) { continue }
+  $fastColExpr = if (-not [string]::IsNullOrWhiteSpace([string]$tMeta.fastChecksumExpr)) { [string]$tMeta.fastChecksumExpr } else { [string]$tMeta.canonicalExpr }
+  $backupTable = $tbl + '_backup'
+  $chk = $Cn.CreateCommand()
+  $chk.CommandText = "SELECT CASE WHEN OBJECT_ID(@tbl,'U') IS NULL THEN 0 ELSE 1 END"
+  [void]$chk.Parameters.Add('@tbl', [System.Data.SqlDbType]::NVarChar, 128); $chk.Parameters['@tbl'].Value = "dbo.$backupTable"
+  if ([int]$chk.ExecuteScalar() -eq 0) {
+   foreach ($ta in $ChunkPeriods) {
+    [void]$digests.Add([pscustomobject]@{ thAkdk = $ta; tableName = $tbl; rowCount = 0L; digestHash = $emptyDigest })
+   }
+   continue
+  }
+  if ($tbl -eq 'tbio01') {
+   $sql = @"
+IF OBJECT_ID('tempdb..#PeriodNimsL1') IS NOT NULL DROP TABLE #PeriodNimsL1;
+CREATE TABLE #PeriodNimsL1 (ThAkdk CHAR(5) NOT NULL, nim1 CHAR(9) NOT NULL, PRIMARY KEY (ThAkdk, nim1));
+INSERT #PeriodNimsL1(ThAkdk, nim1)
+SELECT DISTINCT p.ThAkdk, r.nim1 FROM dbo.treg_backup r JOIN #TargetL1Periods p ON p.ThAkdk = r.th_akdk
+UNION
+SELECT DISTINCT p.ThAkdk, k.nim1 FROM dbo.tkrs06_backup k JOIN #TargetL1Periods p ON p.ThAkdk = k.th_akdk
+UNION
+SELECT DISTINCT p.ThAkdk, a.nim1 FROM dbo.t_absensi14_backup a JOIN #TargetL1Periods p ON p.ThAkdk = a.th_akdk;
+
+;WITH FastRows AS (
+ SELECT pn.ThAkdk,
+  BINARY_CHECKSUM($fastColExpr) AS Bc,
+  CHECKSUM($fastColExpr) AS Cs
+ FROM #PeriodNimsL1 pn
+ JOIN dbo.tbio01_backup src ON src.nim1 = pn.nim1
+)
+SELECT p.ThAkdk,
+ COUNT_BIG(f.Bc) AS RowCnt,
+ LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+  CONVERT(VARCHAR(30), COUNT_BIG(f.Bc)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(f.Bc), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, f.Bc)), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(f.Cs), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, f.Cs)), 0))
+ )), 2)) AS DigestHash
+FROM #TargetL1Periods p
+LEFT JOIN FastRows f ON f.ThAkdk = p.ThAkdk
+GROUP BY p.ThAkdk;
+"@
+  } else {
+   $sql = @"
+;WITH FastRows AS (
+ SELECT p.ThAkdk,
+  BINARY_CHECKSUM($fastColExpr) AS Bc,
+  CHECKSUM($fastColExpr) AS Cs
+ FROM dbo.[$backupTable] src
+ JOIN #TargetL1Periods p ON p.ThAkdk = src.th_akdk
+)
+SELECT p.ThAkdk,
+ COUNT_BIG(f.Bc) AS RowCnt,
+ LOWER(CONVERT(VARCHAR(64), HASHBYTES('SHA2_256', CONCAT(
+  CONVERT(VARCHAR(30), COUNT_BIG(f.Bc)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(f.Bc), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, f.Bc)), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(CHECKSUM_AGG(f.Cs), 0)), ':',
+  CONVERT(VARCHAR(30), ISNULL(SUM(CONVERT(BIGINT, f.Cs)), 0))
+ )), 2)) AS DigestHash
+FROM #TargetL1Periods p
+LEFT JOIN FastRows f ON f.ThAkdk = p.ThAkdk
+GROUP BY p.ThAkdk;
+"@
+  }
+  $cmd = $Cn.CreateCommand(); $cmd.CommandTimeout = 900; $cmd.CommandText = $sql
+  $rd = $cmd.ExecuteReader()
+  try {
+   while ($rd.Read()) {
+    [void]$digests.Add([pscustomobject]@{
+     thAkdk     = ([string]$rd['ThAkdk']).Trim()
+     tableName  = $tbl
+     rowCount   = [int64]$rd['RowCnt']
+     digestHash = [string]$rd['DigestHash']
+    })
+   }
+  } finally { $rd.Close() }
+ }
+ return ,$digests.ToArray()
 }
 function Get-BackupPeriodDigest([System.Data.SqlClient.SqlConnection]$Cn, [string]$ThAkdk, [string]$TableName, [string]$FastChecksumExpr) {
  $backupTable = $TableName + '_backup'
@@ -881,30 +1378,20 @@ function Process-ContentVerificationJobs($database) {
   }
   $tableLabels = @{ 'tbio01' = 'Biodata'; 'treg' = 'Registrasi'; 'tkrs06' = 'KRS'; 't_absensi14' = 'Absensi' }
   $totalPeriods = $periods.Count
-  $stepsPerPeriod = $tables.Count + 1
-  $totalSteps = [Math]::Max(1, $totalPeriods * $stepsPerPeriod)
-  $stepIndex = 0
-  $periodIndex = 0
+  $chunkSize = 6
   $diffCapReached = $false
   $bucketBatchSize = 16
-  foreach ($ta in $periods) {
-   $periodIndex++
-   $periodDigests = [Collections.Generic.List[object]]::new()
-   foreach ($tbl in $tables) {
-    $stepIndex++
-    $pct = 5 + [int][Math]::Round((88.0 * $stepIndex) / $totalSteps)
-    $tblLabel = if ($tableLabels.ContainsKey($tbl)) { $tableLabels[$tbl] } else { $tbl }
-    Update-VerificationProgress $vId ("[$pct%] Memeriksa data backup TA $ta - $tblLabel ($periodIndex/$totalPeriods)...") $database.Ready
-    $tMeta = $meta.$tbl
-    if ($null -ne $tMeta) {
-     $fastColExpr = if (-not [string]::IsNullOrWhiteSpace([string]$tMeta.fastChecksumExpr)) { [string]$tMeta.fastChecksumExpr } else { [string]$tMeta.canonicalExpr }
-     [void]$periodDigests.Add((Get-BackupPeriodDigest $cn $ta $tbl $fastColExpr))
-    }
-   }
-   $stepIndex++
-   $pctCompare = 5 + [int][Math]::Round((88.0 * $stepIndex) / $totalSteps)
-   Update-VerificationProgress $vId ("[$pctCompare%] Membandingkan data TA $ta dengan database aktif ($periodIndex/$totalPeriods)...") $database.Ready
-   $l1Result = Invoke-AgentApi 'verifydigests' @{ databaseReady = $database.Ready; verificationId = $vId; digests = @($periodDigests) } 900
+  $processedPeriods = 0
+  for ($cStart = 0; $cStart -lt $totalPeriods; $cStart += $chunkSize) {
+   $cEnd = [Math]::Min($totalPeriods - 1, $cStart + $chunkSize - 1)
+   $chunkPeriods = @($periods[$cStart..$cEnd])
+   $pctStart = 5 + [int][Math]::Round((80.0 * $processedPeriods) / [Math]::Max(1, $totalPeriods))
+   Update-VerificationProgress $vId ("[$pctStart%] Memeriksa ringkasan data backup ($($cStart + 1)-$($cEnd + 1) dari $totalPeriods periode)...") $database.Ready
+   $chunkDigests = Get-BackupMultiPeriodDigests $cn $chunkPeriods $meta
+   $processedPeriods += $chunkPeriods.Count
+   $pctCompare = 5 + [int][Math]::Round((88.0 * $processedPeriods) / [Math]::Max(1, $totalPeriods))
+   Update-VerificationProgress $vId ("[$pctCompare%] Membandingkan dengan database aktif ($processedPeriods/$totalPeriods periode)...") $database.Ready
+   $l1Result = Invoke-AgentApi 'verifydigests' @{ databaseReady = $database.Ready; verificationId = $vId; digests = @($chunkDigests) } 900
    $mismatchedItems = @($l1Result.mismatched)
    $mismatchedTotal = $mismatchedItems.Count
    $mismatchedIdx = 0
