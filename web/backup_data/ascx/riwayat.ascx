@@ -693,6 +693,7 @@ Menyajikan:
             Using cn As New SqlConnection(connstringLive)
                 Using cmd As New SqlCommand("dbo.sp_CancelContentVerification", cn)
                     cmd.CommandType = CommandType.StoredProcedure
+                    cmd.CommandTimeout = 120
                     cmd.Parameters.Add("@VerificationId", SqlDbType.UniqueIdentifier).Value = DBNull.Value
                     cmd.Parameters.Add("@CancelledBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
                     cn.Open()
@@ -761,6 +762,7 @@ Menyajikan:
                 cn.Open()
                 Using cmd As New SqlCommand("dbo.sp_CreateBackupTransferJob", cn)
                     cmd.CommandType = CommandType.StoredProcedure
+                    cmd.CommandTimeout = 300
                     cmd.Parameters.Add("@CutoffThAkdk", SqlDbType.Char, 5).Value = maxTa
                     cmd.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
                     cmd.Parameters.Add("@TriggerSource", SqlDbType.VarChar, 10).Value = "MANUAL"
@@ -788,30 +790,37 @@ Menyajikan:
         End Try
     End Sub
 
+    Private Sub ExecuteVerifyBackupPeriodInventory(cn As SqlConnection, thAkdk As Object)
+        Using cmd As New SqlCommand("dbo.sp_VerifyBackupPeriodInventory", cn)
+            cmd.CommandType = CommandType.StoredProcedure
+            cmd.CommandTimeout = 300
+            cmd.Parameters.Add("@ThAkdk", SqlDbType.Char, 5).Value = thAkdk
+            cmd.ExecuteNonQuery()
+        End Using
+    End Sub
+
     Protected Sub btnCheckVerification_Click(sender As Object, e As EventArgs)
         CurrentSection = "reconciliation"
         Try
             Dim serviceState = ReadBackupServiceState()
             Using cn As New SqlConnection(connstringLive)
                 cn.Open()
-                Using cmd As New SqlCommand("dbo.sp_VerifyBackupPeriodInventory", cn)
-                    cmd.CommandType = CommandType.StoredProcedure
-                    cmd.Parameters.Add("@ThAkdk", SqlDbType.Char, 5).Value = DBNull.Value
-                    cmd.ExecuteNonQuery()
-                End Using
                 If serviceState.IsReady Then
                     Try
                         Using cmdContent As New SqlCommand("dbo.sp_RequestContentVerification", cn)
                             cmdContent.CommandType = CommandType.StoredProcedure
+                            cmdContent.CommandTimeout = 300
                             cmdContent.Parameters.Add("@ThAkdk", SqlDbType.Char, 5).Value = DBNull.Value
                             cmdContent.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
                             cmdContent.ExecuteNonQuery()
                         End Using
                         litHistoryMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-shield'></i> <strong>Verifikasi Jumlah &amp; Pemeriksaan Isi Data Dimulai.</strong> Pemeriksaan jumlah mahasiswa selesai, dan layanan backup kini sedang memeriksa kesesuaian isi data.</div>"
                     Catch sqlEx As SqlException When sqlEx.Number = 2812
+                        ExecuteVerifyBackupPeriodInventory(cn, DBNull.Value)
                         litHistoryMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Verifikasi Jumlah Selesai.</strong> Fitur pemeriksaan isi data belum diaktifkan pada database.</div>"
                     End Try
                 Else
+                    ExecuteVerifyBackupPeriodInventory(cn, DBNull.Value)
                     litHistoryMessage.Text = "<div class='alert alert-warning alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Verifikasi Jumlah Selesai, Layanan Backup Offline.</strong> Jumlah mahasiswa telah diperiksa, namun pemeriksaan isi data tidak dapat dimulai karena layanan backup belum siap.</div>"
                 End If
             End Using
@@ -834,6 +843,7 @@ Menyajikan:
                 Using cn As New SqlConnection(connstringLive)
                     Using cmd As New SqlCommand("dbo.sp_CreateBackupTransferJob", cn)
                         cmd.CommandType = CommandType.StoredProcedure
+                        cmd.CommandTimeout = 300
                         cmd.Parameters.Add("@CutoffThAkdk", SqlDbType.Char, 5).Value = targetTa
                         cmd.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
                         cmd.Parameters.Add("@TriggerSource", SqlDbType.VarChar, 10).Value = "MANUAL"
@@ -862,6 +872,7 @@ Menyajikan:
                 Using cn As New SqlConnection(connstringLive)
                     Using cmd As New SqlCommand("dbo.sp_CreateRestoreTransferJob", cn)
                         cmd.CommandType = CommandType.StoredProcedure
+                        cmd.CommandTimeout = 300
                         cmd.Parameters.Add("@StudentNim", SqlDbType.Char, 9).Value = DBNull.Value
                         cmd.Parameters.Add("@ThAkdkList", SqlDbType.NVarChar, -1).Value = targetTa
                         cmd.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
@@ -890,6 +901,7 @@ Menyajikan:
                 Using cn As New SqlConnection(connstringLive)
                     Using cmd As New SqlCommand("dbo.sp_RequestContentVerification", cn)
                         cmd.CommandType = CommandType.StoredProcedure
+                        cmd.CommandTimeout = 300
                         cmd.Parameters.Add("@ThAkdk", SqlDbType.Char, 5).Value = targetTa
                         cmd.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
                         cn.Open()
