@@ -657,8 +657,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
     End If
    End Using
   End Using
-  Dim triggerVerify = String.Equals(GetValue(body,"triggerVerify"),"true",StringComparison.OrdinalIgnoreCase)
-  If String.Equals(statusVal,"SUCCESS",StringComparison.OrdinalIgnoreCase) AndAlso pendingCount=0 AndAlso triggerVerify Then
+  If String.Equals(statusVal,"SUCCESS",StringComparison.OrdinalIgnoreCase) AndAlso pendingCount=0 Then
    TriggerPostBackupVerification(cn,apiKey,jobId)
   End If
   Return New With {.ok=True,.status=statusVal,.pendingStudents=pendingCount,.copiedStudents=copiedCount,.skippedStudents=skippedCount}
