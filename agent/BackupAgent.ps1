@@ -804,7 +804,7 @@ function Invoke-BackupDeltaPlan($claim, $database) {
    $bktResult = Invoke-AgentApi 'backupdeltabuckets' @{ databaseReady = $database.Ready; message = 'Delta Sync bucket'; jobId = [string]$claim.jobId; bucketCount = $bucketCount; periods = @($allPeriods); buckets = @($localBuckets) } 600
    $mismatched = @($bktResult.mismatched)
    if ($mismatched.Count -eq 0) {
-    $applyEmpty = Invoke-AgentApi 'backupapplydelta' @{ databaseReady = $database.Ready; jobId = [string]$claim.jobId; keepNims = @(); fullPeriods = @(); triggerVerify = $false } 300
+    $applyEmpty = Invoke-AgentApi 'backupapplydelta' @{ databaseReady = $database.Ready; jobId = [string]$claim.jobId; keepNims = @(); fullPeriods = @(); triggerVerify = $true } 300
     Write-AgentLog ('Delta Sync job ' + $claim.jobId + ': seluruh ' + $applyEmpty.skippedStudents + ' mahasiswa sudah identik.')
     return $applyEmpty
    }
@@ -871,7 +871,7 @@ function Invoke-BackupDeltaPlan($claim, $database) {
     Write-AgentLog ('Delta Sync job ' + $claim.jobId + ': menghapus ' + $deletedExtraCount + ' baris ekstra di database backup.')
    }
    $keepNimsArr = @($keepNimSet)
-   $applyRes = Invoke-AgentApi 'backupapplydelta' @{ databaseReady = $database.Ready; jobId = [string]$claim.jobId; keepNims = @($keepNimsArr); fullPeriods = @($fullPeriods); triggerVerify = ($deletedExtraCount -gt 0) } 300
+   $applyRes = Invoke-AgentApi 'backupapplydelta' @{ databaseReady = $database.Ready; jobId = [string]$claim.jobId; keepNims = @($keepNimsArr); fullPeriods = @($fullPeriods); triggerVerify = $true } 300
    Write-AgentLog ('Delta Sync job ' + $claim.jobId + ': ' + $applyRes.pendingStudents + ' mahasiswa selisih akan disalin, ' + $applyRes.skippedStudents + ' mahasiswa identik dilewati.')
    return $applyRes
   } finally {

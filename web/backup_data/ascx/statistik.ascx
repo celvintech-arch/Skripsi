@@ -895,8 +895,7 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
                                     <th class="text-right" style="width: 115px; color: #2563eb;"><i class="fa fa-server"></i> Aktif</th>
                                     <th class="text-right" style="width: 115px; color: #0d9488;"><i class="fa fa-laptop"></i> Cadangan</th>
                                     <th class="text-right" style="width: 85px;">Selisih</th>
-                                    <th class="text-center" style="width: 120px;">Status Jumlah</th>
-                                    <th class="text-center" style="width: 160px;">Verifikasi Isi (SHA-256)</th>
+                                    <th class="text-center" style="width: 210px;">Verifikasi Isi Data</th>
                                     <th style="width: 135px;">Waktu Verifikasi</th>
                                 </tr>
                             </thead>
@@ -923,10 +922,7 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
                                                 <% End If %>
                                             </td>
                                             <td class="text-center">
-                                                <%= VerificationBadge(r("VerificationStatus"), r("VerifiedAt")) %>
-                                            </td>
-                                            <td class="text-center">
-                                                <%= ContentVerificationBadge(r("ContentStatus"), r("ContentMismatchCount"), r("ContentVerifiedAt")) %>
+                                                <%= CombinedVerificationBadge(r("VerificationStatus"), r("ContentStatus"), r("ContentMismatchCount"), r("LiveStudentCount"), r("BackupStudents"), r("VerifiedAt"), r("ContentVerifiedAt")) %>
                                             </td>
                                             <td class="text-muted text-sm">
                                                 <%= If(InventoryTable.Columns.Contains("ContentVerifiedAt") AndAlso Not IsDBNull(r("ContentVerifiedAt")), CDate(r("ContentVerifiedAt")).ToString("dd/MM/yyyy HH:mm"), If(Not IsDBNull(r("VerifiedAt")), CDate(r("VerifiedAt")).ToString("dd/MM/yyyy HH:mm"), If(Not IsDBNull(r("UpdatedAt")), CDate(r("UpdatedAt")).ToString("dd/MM/yyyy HH:mm"), "-"))) %>
@@ -935,7 +931,7 @@ real-time via polling AJAX, serta pusat rekonsiliasi sinkronisasi per Tahun Akad
                                     <% Next %>
                                 <% Else %>
                                     <tr>
-                                        <td colspan="7" class="text-center text-muted" style="padding: 24px;">
+                                        <td colspan="6" class="text-center text-muted" style="padding: 24px;">
                                             Belum ada data inventaris periode yang tercatat.
                                         </td>
                                     </tr>

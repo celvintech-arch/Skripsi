@@ -331,6 +331,62 @@ kesehatan agen background, sistem otorisasi peran (RBAC), dan fungsi pembantu (h
         End Select
     End Function
 
+    ' Menghasilkan HTML badge gabungan verifikasi jumlah mahasiswa dan kesesuaian isi data
+    Public Function CombinedVerificationBadge(vStatusObj As Object, cStatusObj As Object, mismatchCountObj As Object, liveObj As Object, backupObj As Object, verifiedAtObj As Object, contentVerifiedAtObj As Object) As String
+        Dim vStatus As String = If(vStatusObj Is Nothing OrElse IsDBNull(vStatusObj), "UNVERIFIED", vStatusObj.ToString().Trim().ToUpperInvariant())
+        Dim cStatus As String = If(cStatusObj Is Nothing OrElse IsDBNull(cStatusObj), "UNVERIFIED", cStatusObj.ToString().Trim().ToUpperInvariant())
+        Dim mismatchCount As Integer = If(mismatchCountObj Is Nothing OrElse IsDBNull(mismatchCountObj), 0, Convert.ToInt32(mismatchCountObj))
+        Dim liveCount As Integer = If(liveObj Is Nothing OrElse IsDBNull(liveObj), 0, Convert.ToInt32(liveObj))
+        Dim backupCount As Integer = If(backupObj Is Nothing OrElse IsDBNull(backupObj), 0, Convert.ToInt32(backupObj))
+        Dim studentDiff As Integer = liveCount - backupCount
+
+        Dim timeParts As New System.Collections.Generic.List(Of String)()
+        If verifiedAtObj IsNot Nothing AndAlso Not IsDBNull(verifiedAtObj) Then
+            timeParts.Add("Jumlah: " & CDate(verifiedAtObj).ToString("dd MMM yyyy HH:mm"))
+        End If
+        If contentVerifiedAtObj IsNot Nothing AndAlso Not IsDBNull(contentVerifiedAtObj) Then
+            timeParts.Add("Isi: " & CDate(contentVerifiedAtObj).ToString("dd MMM yyyy HH:mm"))
+        End If
+        Dim tooltip As String = If(timeParts.Count > 0, " title='" & Server.HtmlEncode(String.Join(" | ", timeParts.ToArray())) & "'", "")
+
+        If vStatus = "ARCHIVED" OrElse cStatus = "ARCHIVED" Then
+            Return "<span class='label label-info'" & tooltip & "><i class='fa fa-archive'></i> Terarsip</span>"
+        End If
+
+        If cStatus = "CONTENT_MISMATCH" Then
+            Dim txt As String = If(mismatchCount > 0, mismatchCount.ToString("N0") & " Selisih Baris", "Isi Berbeda")
+            Dim html As String = "<span class='label label-danger'" & tooltip & "><i class='fa fa-exclamation-circle'></i> " & txt & "</span>"
+            If studentDiff <> 0 Then
+                Dim signTxt As String = If(studentDiff > 0, "+" & studentDiff.ToString("N0"), studentDiff.ToString("N0"))
+                html &= "<div class='small text-danger' style='margin-top: 3px; font-size: 11px;'>Selisih mahasiswa: " & signTxt & "</div>"
+            End If
+            Return html
+        End If
+
+        If vStatus = "MISMATCH" Then
+            Dim signTxt As String = If(studentDiff > 0, "+" & studentDiff.ToString("N0"), studentDiff.ToString("N0"))
+            Dim html As String = "<span class='label label-danger'" & tooltip & "><i class='fa fa-exclamation-triangle'></i> Selisih Jumlah (" & signTxt & " mhs)</span>"
+            If cStatus = "UNVERIFIED" Then
+                html &= "<div class='small text-muted' style='margin-top: 3px; font-size: 11px;'>Isi belum dicek</div>"
+            End If
+            Return html
+        End If
+
+        If vStatus = "VERIFIED" AndAlso cStatus = "CONTENT_MATCH" Then
+            Return "<span class='label label-success'" & tooltip & "><i class='fa fa-check-circle'></i> Isi &amp; Jumlah Cocok</span>"
+        End If
+
+        If cStatus = "CONTENT_MATCH" Then
+            Return "<span class='label label-success'" & tooltip & "><i class='fa fa-check-square-o'></i> Isi Cocok</span>"
+        End If
+
+        If vStatus = "VERIFIED" Then
+            Return "<span class='label label-default'" & tooltip & "><i class='fa fa-shield'></i> Jumlah Cocok &bull; Isi Belum Dicek</span>"
+        End If
+
+        Return "<span class='label label-default'" & tooltip & "><i class='fa fa-clock-o'></i> Belum Dicek</span>"
+    End Function
+
     ' Mengambil ringkasan inventaris per periode beserta kolom integritas isi SHA-256 (kompatibel sebelum & sesudah migrasi SQL)
     Public Function GetInventorySummaryData(Optional thAkdkFilter As String = "") As DataTable
         Dim data As New DataTable()

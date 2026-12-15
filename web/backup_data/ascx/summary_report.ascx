@@ -392,14 +392,9 @@ End Function
      <asp:BoundField DataField="ThAkdk" HeaderText="Tahun Akademik" ItemStyle-Font-Bold="true" />
      <asp:BoundField DataField="BackupStudents" HeaderText="Mahasiswa pada Backup" DataFormatString="{0:N0}" ItemStyle-HorizontalAlign="Right" HeaderStyle-CssClass="text-right" />
      <asp:BoundField DataField="LiveStudentCount" HeaderText="Mahasiswa Data Aktif" DataFormatString="{0:N0}" ItemStyle-HorizontalAlign="Right" HeaderStyle-CssClass="text-right" />
-     <asp:TemplateField HeaderText="Verifikasi Jumlah" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
+     <asp:TemplateField HeaderText="Verifikasi Isi Data" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
       <ItemTemplate>
-       <%# VerificationBadge(Eval("VerificationStatus"), Eval("VerifiedAt")) %>
-      </ItemTemplate>
-     </asp:TemplateField>
-     <asp:TemplateField HeaderText="Verifikasi Isi (SHA-256)" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
-      <ItemTemplate>
-       <%# ContentVerificationBadge(Eval("ContentStatus"), Eval("ContentMismatchCount"), Eval("ContentVerifiedAt")) %>
+       <%# CombinedVerificationBadge(Eval("VerificationStatus"), Eval("ContentStatus"), Eval("ContentMismatchCount"), Eval("LiveStudentCount"), Eval("BackupStudents"), Eval("VerifiedAt"), Eval("ContentVerifiedAt")) %>
       </ItemTemplate>
      </asp:TemplateField>
      <asp:BoundField DataField="UpdatedAt" HeaderText="Sinkronisasi Terakhir" DataFormatString="{0:dd MMM yyyy HH:mm:ss}" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center" />

@@ -80,6 +80,9 @@ Menyajikan:
         End If
 
         If Not IsPostBack Then
+            If CurrentSection = "reconciliation" Then
+                Session.Remove("BackupSyncReturnSection")
+            End If
             ApplyHistoryFilterFromQuery()
             LoadHistory()
             CheckRedirectNotifications()
@@ -87,6 +90,10 @@ Menyajikan:
     End Sub
 
     Private Sub CheckRedirectNotifications()
+        If Request.QueryString("sync_completed") = "1" AndAlso Not ContentVerifyActive Then
+            litHistoryMessage.Text = "<div class='alert alert-success alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Sinkronisasi Selesai.</strong> Status periode di bawah telah diperbarui berdasarkan pemeriksaan terbaru.</div>"
+            Return
+        End If
         Dim refParam = Request.QueryString("ref")
         If String.IsNullOrWhiteSpace(refParam) Then Return
 
@@ -780,6 +787,7 @@ Menyajikan:
                     End Using
                 End Using
             End Using
+            Session("BackupSyncReturnSection") = "reconciliation"
             CurrentSection = "active"
             LoadActiveJobs()
             LoadInventorySummary()
@@ -856,6 +864,7 @@ Menyajikan:
                         End Using
                     End Using
                 End Using
+                Session("BackupSyncReturnSection") = "reconciliation"
                 CurrentSection = "active"
                 LoadActiveJobs()
                 LoadInventorySummary()
@@ -1256,36 +1265,15 @@ Menyajikan:
                         <asp:BoundField DataField="ThAkdk" HeaderText="Tahun Akademik" ItemStyle-Font-Bold="true" />
                         <asp:BoundField DataField="BackupStudents" HeaderText="Mahasiswa pada Backup" DataFormatString="{0:N0}" ItemStyle-HorizontalAlign="Right" HeaderStyle-CssClass="text-right" />
                         <asp:BoundField DataField="LiveStudentCount" HeaderText="Mahasiswa Data Aktif" DataFormatString="{0:N0}" ItemStyle-HorizontalAlign="Right" HeaderStyle-CssClass="text-right" />
-                        <asp:TemplateField HeaderText="Verifikasi Jumlah" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
-                            <ItemTemplate>
-                                <%# VerificationBadge(Eval("VerificationStatus"), Eval("VerifiedAt")) %>
-                            </ItemTemplate>
-                        </asp:TemplateField>
                         <asp:TemplateField HeaderText="Verifikasi Isi Data" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
                             <ItemTemplate>
-                                <%# ContentVerificationBadge(Eval("ContentStatus"), Eval("ContentMismatchCount"), Eval("ContentVerifiedAt")) %>
+                                <%# CombinedVerificationBadge(Eval("VerificationStatus"), Eval("ContentStatus"), Eval("ContentMismatchCount"), Eval("LiveStudentCount"), Eval("BackupStudents"), Eval("VerifiedAt"), Eval("ContentVerifiedAt")) %>
                             </ItemTemplate>
                         </asp:TemplateField>
                         <asp:BoundField DataField="UpdatedAt" HeaderText="Sinkronisasi Terakhir" DataFormatString="{0:dd MMM yyyy HH:mm:ss}" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center" />
                         <asp:TemplateField HeaderText="Tindakan" ItemStyle-HorizontalAlign="Center" HeaderStyle-CssClass="text-center">
                             <ItemTemplate>
-                                <div style="display: inline-flex; gap: 4px; flex-wrap: wrap; justify-content: center;">
-                                    <asp:LinkButton ID="btnVerifyContent" runat="server"
-                                        CommandName="VerifyPeriodContent"
-                                        CommandArgument='<%# Eval("ThAkdk") %>'
-                                        CssClass="btn btn-xs btn-default"
-                                        Visible='<%# CanVerifyPeriodContent(Eval("VerificationStatus"), Eval("ContentStatus")) %>'
-                                        ToolTip="Periksa kesesuaian isi data khusus untuk periode ini">
-                                        <i class="fa fa-shield"></i> Cek Isi
-                                    </asp:LinkButton>
-                                    <asp:LinkButton ID="btnInspectContent" runat="server"
-                                        CommandName="InspectContent"
-                                        CommandArgument='<%# Eval("ThAkdk") %>'
-                                        CssClass='<%# If(Eval("ContentStatus").ToString() = "CONTENT_MISMATCH", "btn btn-xs btn-danger", "btn btn-xs btn-info") %>'
-                                        Visible='<%# CanInspectContent(Eval("ContentStatus")) %>'
-                                        ToolTip="Lihat rincian tabel dan daftar data yang berbeda">
-                                        <i class="fa fa-search"></i> Rincian Isi
-                                    </asp:LinkButton>
+                                <div style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: center; align-items: center;">
                                     <asp:LinkButton ID="btnSyncPeriod" runat="server"
                                         CommandName="SyncPeriod"
                                         CommandArgument='<%# Eval("ThAkdk") %>'
@@ -1307,11 +1295,22 @@ Menyajikan:
                                         ToolTip="Pulihkan data mahasiswa dari Database Backup ke Database Aktif">
                                         <%# RestoreButtonText(Eval("LiveStudentCount")) %>
                                     </asp:LinkButton>
-                                    <asp:Label ID="lblVerified" runat="server"
-                                        CssClass="text-success small"
-                                        Visible='<%# Eval("VerificationStatus").ToString().Trim().ToUpperInvariant() = "VERIFIED" AndAlso Eval("ContentStatus").ToString().Trim().ToUpperInvariant() = "CONTENT_MATCH" %>'>
-                                        <i class="fa fa-check"></i> Sesuai
-                                    </asp:Label>
+                                    <asp:LinkButton ID="btnInspectContent" runat="server"
+                                        CommandName="InspectContent"
+                                        CommandArgument='<%# Eval("ThAkdk") %>'
+                                        CssClass='<%# If(Eval("ContentStatus").ToString() = "CONTENT_MISMATCH", "btn btn-xs btn-danger", "btn btn-xs btn-default") %>'
+                                        Visible='<%# CanInspectContent(Eval("ContentStatus")) %>'
+                                        ToolTip="Lihat rincian tabel dan daftar data yang berbeda">
+                                        <i class="fa fa-search"></i> Rincian Isi
+                                    </asp:LinkButton>
+                                    <asp:LinkButton ID="btnVerifyContent" runat="server"
+                                        CommandName="VerifyPeriodContent"
+                                        CommandArgument='<%# Eval("ThAkdk") %>'
+                                        CssClass="btn btn-xs btn-default"
+                                        Visible='<%# CanVerifyPeriodContent(Eval("VerificationStatus"), Eval("ContentStatus")) %>'
+                                        ToolTip="Periksa kesesuaian isi data khusus untuk periode ini">
+                                        <i class="fa fa-shield"></i> Cek Isi
+                                    </asp:LinkButton>
                                     <asp:Label ID="lblContentPending" runat="server"
                                         CssClass="text-muted small"
                                         Visible='<%# (Eval("VerificationStatus").ToString().Trim().ToUpperInvariant() = "VERIFIED" OrElse Eval("VerificationStatus").ToString().Trim().ToUpperInvariant() = "UNVERIFIED") AndAlso Eval("ContentStatus").ToString().Trim().ToUpperInvariant() = "UNVERIFIED" %>'>
@@ -1463,6 +1462,7 @@ function confirmRestorePeriod(button) {
     var isPolling = false;
     var hadActiveJobs = <%= If(ActiveJobCount > 0, "true", "false") %>;
     var currentSection = "<%= CurrentSection %>";
+    var activeReturnSection = "<%= If(String.Equals(Convert.ToString(Session("BackupSyncReturnSection")), "reconciliation", StringComparison.Ordinal), "reconciliation", "history") %>";
 
     function pollActiveRiwayat() {
         if (isPolling) return;
@@ -1494,9 +1494,12 @@ function confirmRestorePeriod(button) {
                     setTimeout(pollActiveRiwayat, fastPollInterval);
                 } else {
                     if (hadActiveJobs) {
-                        // Semua proses baru saja selesai -> refresh ke riwayat selesai agar audit trail terupdate
                         setTimeout(function () {
-                            window.location.replace("<%= GetTabUrl("riwayat", "history", "completed=1") %>");
+                            if (activeReturnSection === "reconciliation") {
+                                window.location.replace("<%= GetTabUrl("riwayat", "reconciliation", "sync_completed=1") %>");
+                            } else {
+                                window.location.replace("<%= GetTabUrl("riwayat", "history", "completed=1") %>");
+                            }
                         }, 1200);
                     } else if (currentSection === "active") {
                         setTimeout(pollActiveRiwayat, idlePollInterval);
