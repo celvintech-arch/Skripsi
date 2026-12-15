@@ -1310,6 +1310,7 @@ BEGIN
                            CHECKSUM(' + @fastExpr + N') AS Cs
                     FROM dbo.' + QUOTENAME(@curTable) + N' src
                     JOIN @p p ON p.ThAkdk = src.th_akdk
+                    WHERE EXISTS (SELECT 1 FROM dbo.tbio01 b WHERE b.nim1 = src.nim1)
                 )
                 INSERT #LivePeriodDigests(ThAkdk, TableName, RowCnt, DigestHash)
                 SELECT
@@ -1675,6 +1676,7 @@ BEGIN
                     CHECKSUM(' + @fastExpr + N') AS Cs
                 FROM dbo.' + QUOTENAME(@cleanTable) + N' src
                 WHERE src.th_akdk = @ta
+                  AND EXISTS (SELECT 1 FROM dbo.tbio01 b WHERE b.nim1 = src.nim1)
             )
             INSERT #LiveBuckets(BucketId, LiveRowCount, LiveDigest)
             SELECT BucketId, COUNT_BIG(Bc),
@@ -1796,6 +1798,7 @@ BEGIN
                 FROM dbo.' + QUOTENAME(@cleanTable) + N' src
                 JOIN #TargetBuckets tb ON tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
                 WHERE src.th_akdk = @ta
+                  AND EXISTS (SELECT 1 FROM dbo.tbio01 b WHERE b.nim1 = src.nim1)
             )
             INSERT #LiveRows(Nim1, RowKey, RowHash)
             SELECT
@@ -2472,6 +2475,7 @@ BEGIN
                            CHECKSUM(' + @fastExpr + N') AS Cs
                     FROM dbo.' + QUOTENAME(@curTable) + N' src
                     JOIN #DeltaPeriods p ON p.ThAkdk = src.th_akdk
+                    WHERE EXISTS (SELECT 1 FROM dbo.tbio01 b WHERE b.nim1 = src.nim1)
                 )
                 INSERT #LiveDeltaBuckets(ThAkdk, TableName, BucketId, LiveRowCount, LiveDigest)
                 SELECT ThAkdk, ''' + @curTable + N''', BucketId, COUNT_BIG(Bc),
@@ -2622,6 +2626,7 @@ BEGIN
                 FROM dbo.' + QUOTENAME(@cleanTable) + N' src
                 JOIN #DeltaTargetBuckets tb ON tb.ThAkdk = src.th_akdk
                     AND tb.BucketId = CONVERT(INT, ABS(CONVERT(BIGINT, BINARY_CHECKSUM(LTRIM(RTRIM(src.nim1))))) % @bc)
+                WHERE EXISTS (SELECT 1 FROM dbo.tbio01 b WHERE b.nim1 = src.nim1)
             )
             INSERT #LiveDeltaNims(ThAkdk, Nim1, LiveRowCount, LiveDigest)
             SELECT ThAkdk, Nim1, COUNT_BIG(Bc),
