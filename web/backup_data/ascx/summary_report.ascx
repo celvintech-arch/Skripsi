@@ -142,6 +142,7 @@ Private Function AcademicScopeFilterSql() As String
   "(j.RestoreThAkdkList LIKE 'SINGLE:[0-9][0-9][0-9][0-9][0-9]' AND SUBSTRING(j.RestoreThAkdkList,8,5)=@ThAkdk) OR " & _
   "(j.RestoreThAkdkList LIKE 'RANGE:[0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9]' AND @ThAkdk BETWEEN SUBSTRING(j.RestoreThAkdkList,7,5) AND SUBSTRING(j.RestoreThAkdkList,13,5)) OR " & _
   "(j.RestoreThAkdkList LIKE 'UP_TO:[0-9][0-9][0-9][0-9][0-9]' AND @ThAkdk<=SUBSTRING(j.RestoreThAkdkList,7,5)) OR " & _
+  "(j.RestoreThAkdkList LIKE 'LIST:%' AND EXISTS (SELECT 1 FROM STRING_SPLIT(SUBSTRING(j.RestoreThAkdkList,6,LEN(j.RestoreThAkdkList)),',') p WHERE LTRIM(RTRIM(p.value))=@ThAkdk)) OR " & _
   "(NULLIF(LTRIM(RTRIM(j.RestoreThAkdkList)),'') IS NULL AND @ThAkdk<=j.CutoffThAkdk))) OR " & _
   "(j.OperationType='RESTORE' AND EXISTS (SELECT 1 FROM STRING_SPLIT(ISNULL(j.RestoreThAkdkList,''),',') p WHERE LTRIM(RTRIM(p.value))=@ThAkdk)))"
 End Function
@@ -290,6 +291,7 @@ Private Function ScopeText(row As DataRow) As String
   If scope.StartsWith("SINGLE:",StringComparison.OrdinalIgnoreCase) Then Return scope.Substring(7).Trim()
   If scope.StartsWith("RANGE:",StringComparison.OrdinalIgnoreCase) Then Return scope.Substring(6).Trim().Replace("-"," sampai ")
   If scope.StartsWith("UP_TO:",StringComparison.OrdinalIgnoreCase) Then Return scope.Substring(6).Trim() & " dan sebelumnya"
+  If scope.StartsWith("LIST:",StringComparison.OrdinalIgnoreCase) Then scope = scope.Substring(5).Trim()
   Dim periods As New System.Collections.Generic.List(Of String)()
   For Each value As String In scope.Split(","c)
    If Not String.IsNullOrWhiteSpace(value) Then periods.Add(value.Trim())

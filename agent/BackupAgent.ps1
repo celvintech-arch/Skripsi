@@ -265,7 +265,7 @@ function Save-BackupBatch($batch,$schema) {
    foreach($requiredNim in $nims){if(-not $academicFoundNims.ContainsKey(([string]$requiredNim).Trim())){throw ('Payload backup tidak lengkap: NIM '+$requiredNim+' tidak memiliki data akademik di tabel manapun dalam batch.')}}
   }
   $scopeText = ([string]$batch.backupScope).Trim().ToUpperInvariant()
-  $scopeMode = ''; $scopeStart = ''; $scopeEnd = ''
+  $scopeMode = ''; $scopeStart = ''; $scopeEnd = ''; $scopeList = @()
   if ($scopeText.StartsWith('SINGLE:')) {
    $scopeMode = 'SINGLE'; $scopeEnd = $scopeText.Substring(7).Trim()
   } elseif ($scopeText.StartsWith('UP_TO:')) {
@@ -273,6 +273,12 @@ function Save-BackupBatch($batch,$schema) {
   } elseif ($scopeText.StartsWith('RANGE:')) {
    $parts = $scopeText.Substring(6).Split('-')
    if ($parts.Length -eq 2) { $scopeMode = 'RANGE'; $scopeStart = $parts[0].Trim(); $scopeEnd = $parts[1].Trim() }
+  } elseif ($scopeText.StartsWith('LIST:')) {
+   $scopeList = @($scopeText.Substring(5).Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d{5}$' } | Select-Object -Unique)
+   if ($scopeList.Count -gt 0) { $scopeMode = 'LIST' }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($scopeText) -and $scopeMode -eq '') {
+   throw ('Cakupan backup tidak dikenali atau kosong: ' + $scopeText + '. Batch dibatalkan.')
   }
   $nimsTable = [System.Data.DataTable]::new()
   [void]$nimsTable.Columns.Add('nim1', [string])
@@ -309,6 +315,14 @@ function Save-BackupBatch($batch,$schema) {
      $scopeClause = ' AND target.th_akdk BETWEEN @scopeStart AND @scopeEnd'
      [void]$delCmd.Parameters.Add('@scopeStart', [System.Data.SqlDbType]::Char, 5); $delCmd.Parameters['@scopeStart'].Value = $scopeStart
      [void]$delCmd.Parameters.Add('@scopeEnd', [System.Data.SqlDbType]::Char, 5); $delCmd.Parameters['@scopeEnd'].Value = $scopeEnd
+    } elseif ($scopeMode -eq 'LIST') {
+     $scopeParams = @()
+     for ($i = 0; $i -lt $scopeList.Count; $i++) {
+      $pn = '@scopeTa' + $i
+      $scopeParams += $pn
+      [void]$delCmd.Parameters.Add($pn, [System.Data.SqlDbType]::Char, 5); $delCmd.Parameters[$pn].Value = $scopeList[$i]
+     }
+     $scopeClause = ' AND target.th_akdk IN (' + ($scopeParams -join ',') + ')'
     }
    }
    $delCmd.CommandText = 'DELETE target FROM dbo.' + (Quote-Id $target) + ' target JOIN #BatchNims bn ON bn.nim1=target.nim1 WHERE 1=1' + $scopeClause + ';'

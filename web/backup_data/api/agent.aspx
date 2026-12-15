@@ -241,7 +241,7 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
   If batchSize<1 OrElse batchSize>1000 Then Throw New HttpException(400,"Ukuran batch backup harus antara 1 dan 1000.")
   Dim backupScope=GetBackupScope(cn,apiKey,jobId)
   Dim effectiveBatchSize As Integer = batchSize
-  If backupScope.StartsWith("RANGE:",StringComparison.Ordinal) OrElse backupScope.StartsWith("UP_TO:",StringComparison.Ordinal) Then
+  If backupScope.StartsWith("RANGE:",StringComparison.Ordinal) OrElse backupScope.StartsWith("UP_TO:",StringComparison.Ordinal) OrElse backupScope.StartsWith("LIST:",StringComparison.Ordinal) Then
    effectiveBatchSize = Math.Min(batchSize, 150)
   End If
   Dim nims As New List(Of String)()
@@ -344,15 +344,37 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
  Private Sub AddBackupScopeFilter(cmd As SqlCommand,sourceTable As String,scope As String,ByRef sql As String)
   If sourceTable="tbio01" OrElse String.IsNullOrWhiteSpace(scope) Then Return
   Dim mode="",startTa="",endTa=""
+  Dim listPeriods As New List(Of String)()
   If scope.StartsWith("SINGLE:",StringComparison.Ordinal) Then
-   mode="SINGLE":endTa=scope.Substring(7)
+   mode="SINGLE":endTa=scope.Substring(7).Trim()
   ElseIf scope.StartsWith("UP_TO:",StringComparison.Ordinal) Then
-   mode="UP_TO":endTa=scope.Substring(6)
+   mode="UP_TO":endTa=scope.Substring(6).Trim()
   ElseIf scope.StartsWith("RANGE:",StringComparison.Ordinal) Then
    Dim values=scope.Substring(6).Split("-"c)
-   If values.Length=2 Then mode="RANGE":startTa=values(0):endTa=values(1)
+   If values.Length=2 Then mode="RANGE":startTa=values(0).Trim():endTa=values(1).Trim()
+  ElseIf scope.StartsWith("LIST:",StringComparison.Ordinal) Then
+   mode="LIST"
+   For Each rawTa In scope.Substring(5).Split(","c)
+    Dim cleanTa = rawTa.Trim()
+    If cleanTa <> "" Then
+     If Not IsAcademicPeriod(cleanTa) Then Throw New HttpException(400,"Daftar Tahun Akademik job tidak valid.")
+     If Not listPeriods.Contains(cleanTa) Then listPeriods.Add(cleanTa)
+    End If
+   Next
   End If
-   If mode="" OrElse Not IsAcademicPeriod(endTa) Then Throw New HttpException(400,"Cakupan Tahun Akademik job tidak valid.")
+  If mode="" Then Throw New HttpException(400,"Cakupan Tahun Akademik job tidak valid.")
+  If mode="LIST" Then
+   If listPeriods.Count=0 Then Throw New HttpException(400,"Daftar Tahun Akademik job kosong.")
+   Dim taParams As New List(Of String)()
+   For i As Integer = 0 To listPeriods.Count - 1
+    Dim pn = "@scopeTa" & i.ToString()
+    taParams.Add(pn)
+    cmd.Parameters.Add(pn,SqlDbType.Char,5).Value=listPeriods(i)
+   Next
+   sql &= " AND LTRIM(RTRIM(th_akdk)) IN (" & String.Join(",",taParams.ToArray()) & ")"
+   Return
+  End If
+  If Not IsAcademicPeriod(endTa) Then Throw New HttpException(400,"Cakupan Tahun Akademik job tidak valid.")
   cmd.Parameters.Add("@scopeEnd",SqlDbType.Char,5).Value=endTa
   If mode="SINGLE" Then
    sql &= " AND LTRIM(RTRIM(th_akdk))=@scopeEnd"
@@ -463,6 +485,21 @@ Setiap permintaan diautentikasi secara ketat menggunakan header rahasia 'X-Backu
        resetSql &= " AND p.ThAkdk BETWEEN @taStart AND @taEnd"
        resetCmd.Parameters.Add("@taStart",SqlDbType.Char,5).Value=parts(0).Trim()
        resetCmd.Parameters.Add("@taEnd",SqlDbType.Char,5).Value=parts(1).Trim()
+      End If
+     ElseIf scope.StartsWith("LIST:",StringComparison.Ordinal) Then
+      Dim listPeriods As New List(Of String)()
+      For Each rawTa In scope.Substring(5).Split(","c)
+       Dim cleanTa = rawTa.Trim()
+       If IsAcademicPeriod(cleanTa) AndAlso Not listPeriods.Contains(cleanTa) Then listPeriods.Add(cleanTa)
+      Next
+      If listPeriods.Count > 0 Then
+       Dim taParams As New List(Of String)()
+       For i As Integer = 0 To listPeriods.Count - 1
+        Dim pn = "@lta" & i.ToString()
+        taParams.Add(pn)
+        resetCmd.Parameters.Add(pn,SqlDbType.Char,5).Value=listPeriods(i)
+       Next
+       resetSql &= " AND RTRIM(p.ThAkdk) IN (" & String.Join(",",taParams.ToArray()) & ")"
       End If
      End If
      resetSql &= "; END;"

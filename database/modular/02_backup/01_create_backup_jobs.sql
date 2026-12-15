@@ -11,11 +11,13 @@ GO
 CREATE OR ALTER PROCEDURE dbo.sp_CreateBackupTransferJob
  @CutoffThAkdk CHAR(5),@RequestedBy VARCHAR(50),@TriggerSource VARCHAR(10)='MANUAL',
  @SelectionMode VARCHAR(10)='UP_TO',@StartThAkdk CHAR(5)=NULL,
- @SelectedTables VARCHAR(100)='tbio01,treg,tkrs06,t_absensi14'
+ @SelectedTables VARCHAR(100)='tbio01,treg,tkrs06,t_absensi14',
+ @PeriodList NVARCHAR(MAX)=NULL
 AS
 BEGIN
  SET NOCOUNT ON; SET XACT_ABORT ON;
  SET @SelectionMode=UPPER(LTRIM(RTRIM(@SelectionMode))); SET @StartThAkdk=NULLIF(LTRIM(RTRIM(@StartThAkdk)),'');
+ SET @PeriodList=NULLIF(LTRIM(RTRIM(@PeriodList)),'');
  SET @SelectedTables=LOWER(REPLACE(ISNULL(NULLIF(LTRIM(RTRIM(@SelectedTables)),''),'tbio01,treg,tkrs06,t_absensi14'),' ',''));
  DECLARE @tables TABLE(TableName VARCHAR(30) PRIMARY KEY);
  INSERT @tables SELECT DISTINCT LTRIM(RTRIM(value)) FROM STRING_SPLIT(@SelectedTables,',') WHERE LTRIM(RTRIM(value))<>'';
@@ -23,13 +25,37 @@ BEGIN
  IF NOT EXISTS(SELECT 1 FROM @tables WHERE TableName IN('treg','tkrs06','t_absensi14')) THROW 51149,'Pilih minimal satu tabel Registrasi, KRS, atau Absensi.',1;
  IF EXISTS(SELECT 1 FROM @tables WHERE TableName<>'tbio01') AND NOT EXISTS(SELECT 1 FROM @tables WHERE TableName='tbio01') INSERT @tables VALUES('tbio01');
  SET @SelectedTables='tbio01'+CASE WHEN EXISTS(SELECT 1 FROM @tables WHERE TableName='treg') THEN ',treg' ELSE '' END+CASE WHEN EXISTS(SELECT 1 FROM @tables WHERE TableName='tkrs06') THEN ',tkrs06' ELSE '' END+CASE WHEN EXISTS(SELECT 1 FROM @tables WHERE TableName='t_absensi14') THEN ',t_absensi14' ELSE '' END;
- IF @CutoffThAkdk NOT LIKE '[0-9][0-9][0-9][0-9][0-9]' THROW 51105,'TA akhir atau batas harus lima digit.',1;
  IF @TriggerSource NOT IN('MANUAL','SCHEDULED') THROW 51106,'TriggerSource tidak valid.',1;
- IF @SelectionMode NOT IN('SINGLE','RANGE','UP_TO') THROW 51145,'Cakupan backup tidak valid.',1;
- IF @SelectionMode='RANGE' AND (@StartThAkdk IS NULL OR @StartThAkdk NOT LIKE '[0-9][0-9][0-9][0-9][0-9]') THROW 51146,'TA awal rentang harus lima digit.',1;
- IF @SelectionMode='RANGE' AND @StartThAkdk>@CutoffThAkdk BEGIN DECLARE @swap CHAR(5)=@StartThAkdk;SET @StartThAkdk=@CutoffThAkdk;SET @CutoffThAkdk=@swap;END;
- DECLARE @agent UNIQUEIDENTIFIER,@job UNIQUEIDENTIFIER=NEWID(),@target NVARCHAR(30);
- SET @target=CASE @SelectionMode WHEN 'SINGLE' THEN CONCAT('SINGLE:',@CutoffThAkdk) WHEN 'RANGE' THEN CONCAT('RANGE:',@StartThAkdk,'-',@CutoffThAkdk) ELSE CONCAT('UP_TO:',@CutoffThAkdk) END;
+ IF @SelectionMode NOT IN('SINGLE','RANGE','UP_TO','LIST') THROW 51145,'Cakupan backup tidak valid.',1;
+ DECLARE @periods TABLE(ThAkdk CHAR(5) PRIMARY KEY);
+ IF @SelectionMode='LIST'
+ BEGIN
+  IF @PeriodList IS NULL THROW 51146,'Daftar periode backup harus diisi.',1;
+  IF EXISTS(SELECT 1 FROM STRING_SPLIT(@PeriodList,',') WHERE LTRIM(RTRIM(value))<>'' AND LTRIM(RTRIM(value)) NOT LIKE '[0-9][0-9][0-9][0-9][0-9]')
+   THROW 51146,'Setiap TA dalam daftar periode harus lima digit.',1;
+  INSERT @periods(ThAkdk)
+  SELECT DISTINCT CONVERT(CHAR(5),LTRIM(RTRIM(value)))
+  FROM STRING_SPLIT(@PeriodList,',')
+  WHERE LTRIM(RTRIM(value)) LIKE '[0-9][0-9][0-9][0-9][0-9]';
+  IF NOT EXISTS(SELECT 1 FROM @periods) THROW 51146,'Daftar periode backup tidak valid.',1;
+  SELECT @CutoffThAkdk=MAX(ThAkdk) FROM @periods;
+ END
+ ELSE
+ BEGIN
+  IF @CutoffThAkdk NOT LIKE '[0-9][0-9][0-9][0-9][0-9]' THROW 51105,'TA akhir atau batas harus lima digit.',1;
+  IF @SelectionMode='RANGE' AND (@StartThAkdk IS NULL OR @StartThAkdk NOT LIKE '[0-9][0-9][0-9][0-9][0-9]') THROW 51146,'TA awal rentang harus lima digit.',1;
+  IF @SelectionMode='RANGE' AND @StartThAkdk>@CutoffThAkdk BEGIN DECLARE @swap CHAR(5)=@StartThAkdk;SET @StartThAkdk=@CutoffThAkdk;SET @CutoffThAkdk=@swap;END;
+ END;
+ DECLARE @agent UNIQUEIDENTIFIER,@job UNIQUEIDENTIFIER=NEWID(),@target NVARCHAR(MAX);
+ IF @SelectionMode='LIST'
+ BEGIN
+  DECLARE @csvList NVARCHAR(MAX)=STUFF((SELECT ','+ThAkdk FROM @periods ORDER BY ThAkdk DESC FOR XML PATH(''),TYPE).value('.','NVARCHAR(MAX)'),1,1,'');
+  SET @target=CONCAT('LIST:',@csvList);
+ END
+ ELSE
+ BEGIN
+  SET @target=CASE @SelectionMode WHEN 'SINGLE' THEN CONCAT('SINGLE:',@CutoffThAkdk) WHEN 'RANGE' THEN CONCAT('RANGE:',@StartThAkdk,'-',@CutoffThAkdk) ELSE CONCAT('UP_TO:',@CutoffThAkdk) END;
+ END;
  SELECT @agent=AgentId FROM dbo.BackupAgentNode WHERE IsPrimary=1 AND IsEnabled=1;
  IF @agent IS NULL THROW 51103,'Node backup utama belum didaftarkan.',1;
  BEGIN TRAN;
@@ -44,17 +70,20 @@ BEGIN
   SELECT th_akdk, nim1 FROM dbo.treg
   WHERE ((@SelectionMode='SINGLE' AND th_akdk=@CutoffThAkdk)
       OR (@SelectionMode='RANGE' AND th_akdk BETWEEN @StartThAkdk AND @CutoffThAkdk)
-      OR (@SelectionMode='UP_TO' AND th_akdk<=@CutoffThAkdk))
+      OR (@SelectionMode='UP_TO' AND th_akdk<=@CutoffThAkdk)
+      OR (@SelectionMode='LIST' AND EXISTS(SELECT 1 FROM @periods p WHERE p.ThAkdk=th_akdk)))
   UNION
   SELECT th_akdk, nim1 FROM dbo.tkrs06
   WHERE ((@SelectionMode='SINGLE' AND th_akdk=@CutoffThAkdk)
       OR (@SelectionMode='RANGE' AND th_akdk BETWEEN @StartThAkdk AND @CutoffThAkdk)
-      OR (@SelectionMode='UP_TO' AND th_akdk<=@CutoffThAkdk))
+      OR (@SelectionMode='UP_TO' AND th_akdk<=@CutoffThAkdk)
+      OR (@SelectionMode='LIST' AND EXISTS(SELECT 1 FROM @periods p WHERE p.ThAkdk=th_akdk)))
   UNION
   SELECT th_akdk, nim1 FROM dbo.t_absensi14
   WHERE ((@SelectionMode='SINGLE' AND th_akdk=@CutoffThAkdk)
       OR (@SelectionMode='RANGE' AND th_akdk BETWEEN @StartThAkdk AND @CutoffThAkdk)
-      OR (@SelectionMode='UP_TO' AND th_akdk<=@CutoffThAkdk))
+      OR (@SelectionMode='UP_TO' AND th_akdk<=@CutoffThAkdk)
+      OR (@SelectionMode='LIST' AND EXISTS(SELECT 1 FROM @periods p WHERE p.ThAkdk=th_akdk)))
  )
  INSERT dbo.BackupTransferJobStudent(JobId,Nim1)
  SELECT DISTINCT @job,b.nim1

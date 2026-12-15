@@ -352,6 +352,14 @@ Menyajikan:
                 If backupTarget.StartsWith("SINGLE:", StringComparison.OrdinalIgnoreCase) Then Return "TA " & backupTarget.Substring(7)
                 If backupTarget.StartsWith("RANGE:", StringComparison.OrdinalIgnoreCase) Then Return "TA " & backupTarget.Substring(6).Replace("-", " sampai ")
                 If backupTarget.StartsWith("UP_TO:", StringComparison.OrdinalIgnoreCase) Then Return "TA " & backupTarget.Substring(6) & " dan sebelumnya"
+                If backupTarget.StartsWith("LIST:", StringComparison.OrdinalIgnoreCase) Then
+                    Dim listItems As New System.Collections.Generic.List(Of String)()
+                    For Each part As String In backupTarget.Substring(5).Split(","c)
+                        Dim cleanPart As String = part.Trim()
+                        If cleanPart <> "" AndAlso Not listItems.Contains(cleanPart) Then listItems.Add(cleanPart)
+                    Next
+                    If listItems.Count > 0 Then Return "TA: " & String.Join(", ", listItems.ToArray())
+                End If
             End If
             Return If(row.IsNull("CutoffThAkdk"), "-", "TA " & row("CutoffThAkdk").ToString().Trim() & " dan sebelumnya")
         End If
@@ -716,46 +724,67 @@ Menyajikan:
             If Not IsBackupStaff() Then
                 Throw New ApplicationException("Hanya staf operator backup yang berhak menjalankan sinkronisasi data.")
             End If
-            EnsureBackupServiceReady(ReadBackupServiceState(), "Sinkronisasi semua periode")
-            Dim minTa As String = "", maxTa As String = ""
+            Dim inventory = GetInventorySummary()
+            If inventory.Rows.Count = 0 Then
+                Throw New ApplicationException("Belum ada data periode di database backup untuk disinkronkan.")
+            End If
+            Dim syncTargets As New System.Collections.Generic.List(Of String)()
+            Dim mismatchCount As Integer = 0
+            For Each row As DataRow In inventory.Rows
+                Dim ta As String = If(IsDBNull(row("ThAkdk")), "", row("ThAkdk").ToString().Trim())
+                Dim vStatus As String = If(IsDBNull(row("VerificationStatus")), "UNVERIFIED", row("VerificationStatus").ToString().Trim().ToUpperInvariant())
+                Dim cStatus As String = If(inventory.Columns.Contains("ContentStatus") AndAlso Not IsDBNull(row("ContentStatus")), row("ContentStatus").ToString().Trim().ToUpperInvariant(), "UNVERIFIED")
+                If vStatus = "MISMATCH" OrElse cStatus = "CONTENT_MISMATCH" Then
+                    mismatchCount += 1
+                End If
+                If ta <> "" AndAlso CanSyncBackup(row("VerificationStatus"), row("LiveStudentCount"), row("BackupStudents"), row("ContentStatus")) Then
+                    If Not syncTargets.Contains(ta) Then syncTargets.Add(ta)
+                End If
+            Next
+            If syncTargets.Count = 0 Then
+                LoadInventorySummary()
+                If mismatchCount > 0 Then
+                    litHistoryMessage.Text = "<div class='alert alert-warning alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-exclamation-triangle'></i> <strong>Tidak Ada Periode Selisih yang Disinkronkan ke Backup.</strong> Periode selisih yang tersisa memiliki jumlah data backup lebih banyak daripada data aktif, sehingga penanganannya menggunakan tombol <strong>Pulihkan Selisih</strong> pada baris terkait.</div>"
+                Else
+                    litHistoryMessage.Text = "<div class='alert alert-info alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Tidak Ada Periode Selisih.</strong> Seluruh periode yang sudah ada di database backup berstatus sesuai atau belum memiliki selisih yang perlu disinkronkan.</div>"
+                End If
+                Return
+            End If
+
+            EnsureBackupServiceReady(ReadBackupServiceState(), "Sinkronisasi semua periode selisih")
+            Dim maxTa As String = syncTargets(0)
+            For Each ta As String In syncTargets
+                If String.Compare(ta, maxTa, StringComparison.Ordinal) > 0 Then maxTa = ta
+            Next
+
             Using cn As New SqlConnection(connstringLive)
                 cn.Open()
-                Using rangeCmd As New SqlCommand("SELECT MIN(RTRIM(p.ThAkdk)) AS MinTa, MAX(RTRIM(p.ThAkdk)) AS MaxTa FROM dbo.BackupAgentPeriodInventory p JOIN dbo.BackupAgentNode a ON a.AgentId=p.AgentId WHERE a.IsPrimary=1 AND a.IsEnabled=1", cn)
-                    Using rdr = rangeCmd.ExecuteReader()
-                        If rdr.Read() Then
-                            minTa = If(IsDBNull(rdr("MinTa")), "", Convert.ToString(rdr("MinTa")).Trim())
-                            maxTa = If(IsDBNull(rdr("MaxTa")), "", Convert.ToString(rdr("MaxTa")).Trim())
-                        End If
-                    End Using
-                End Using
-                If String.IsNullOrWhiteSpace(minTa) OrElse String.IsNullOrWhiteSpace(maxTa) Then
-                    Throw New ApplicationException("Belum ada data periode di database backup untuk disinkronkan.")
-                End If
                 Using cmd As New SqlCommand("dbo.sp_CreateBackupTransferJob", cn)
                     cmd.CommandType = CommandType.StoredProcedure
                     cmd.Parameters.Add("@CutoffThAkdk", SqlDbType.Char, 5).Value = maxTa
                     cmd.Parameters.Add("@RequestedBy", SqlDbType.VarChar, 50).Value = BackupRequestedBy()
                     cmd.Parameters.Add("@TriggerSource", SqlDbType.VarChar, 10).Value = "MANUAL"
-                    If String.Equals(minTa, maxTa, StringComparison.Ordinal) Then
+                    If syncTargets.Count = 1 Then
                         cmd.Parameters.Add("@SelectionMode", SqlDbType.VarChar, 10).Value = "SINGLE"
                         cmd.Parameters.Add("@StartThAkdk", SqlDbType.Char, 5).Value = DBNull.Value
                     Else
-                        cmd.Parameters.Add("@SelectionMode", SqlDbType.VarChar, 10).Value = "RANGE"
-                        cmd.Parameters.Add("@StartThAkdk", SqlDbType.Char, 5).Value = minTa
+                        cmd.Parameters.Add("@SelectionMode", SqlDbType.VarChar, 10).Value = "LIST"
+                        cmd.Parameters.Add("@StartThAkdk", SqlDbType.Char, 5).Value = DBNull.Value
+                        cmd.Parameters.Add("@PeriodList", SqlDbType.NVarChar, -1).Value = String.Join(",", syncTargets.ToArray())
                     End If
                     cmd.Parameters.Add("@SelectedTables", SqlDbType.VarChar, 100).Value = "tbio01,treg,tkrs06,t_absensi14"
                     Using rd = cmd.ExecuteReader()
-                        If Not rd.Read() Then Throw New ApplicationException("Pembuatan job sinkronisasi semua periode tidak menghasilkan status.")
+                        If Not rd.Read() Then Throw New ApplicationException("Pembuatan job sinkronisasi periode selisih tidak menghasilkan status.")
                     End Using
                 End Using
             End Using
             CurrentSection = "active"
             LoadActiveJobs()
             LoadInventorySummary()
-            Dim scopeDesc As String = If(String.Equals(minTa, maxTa, StringComparison.Ordinal), "TA " & Server.HtmlEncode(maxTa), "TA " & Server.HtmlEncode(minTa) & " s.d. " & Server.HtmlEncode(maxTa))
-            litHistoryMessage.Text = "<div class='alert alert-success alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Job Sinkronisasi Backup Semua Periode Berhasil Dibuat!</strong> Antrean sinkronisasi untuk <strong>" & scopeDesc & "</strong> telah dibuat dan akan segera diproses.</div>"
+            Dim scopeDesc As String = syncTargets.Count.ToString() & " periode selisih (" & Server.HtmlEncode(String.Join(", ", syncTargets.ToArray())) & ")"
+            litHistoryMessage.Text = "<div class='alert alert-success alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><i class='fa fa-check-circle'></i> <strong>Job Sinkronisasi Periode Selisih Berhasil Dibuat!</strong> Antrean sinkronisasi untuk <strong>" & scopeDesc & "</strong> telah dibuat dan akan segera diproses.</div>"
         Catch ex As Exception
-            litHistoryMessage.Text = "<div class='alert alert-danger alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><strong>Sinkronisasi Semua Periode Gagal:</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
+            litHistoryMessage.Text = "<div class='alert alert-danger alert-dismissible'><button type='button' class='close' data-dismiss='alert' aria-label='Close'><span aria-hidden='true'>&times;</span></button><strong>Sinkronisasi Periode Selisih Gagal:</strong> " & Server.HtmlEncode(BackupErrorMessage(ex)) & "</div>"
         End Try
     End Sub
 
@@ -1138,8 +1167,8 @@ Menyajikan:
                     <span class="font-bold" style="font-size: 14px; color: #1e293b;">Pusat Rekonsiliasi &amp; Sinkronisasi Data per Periode</span>
                 </div>
                 <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-                    <asp:LinkButton ID="btnSyncAllPeriods" runat="server" CssClass="btn btn-sm btn-warning" style="font-size: 12px; font-weight: 600;" OnClick="btnSyncAllPeriods_Click" OnClientClick="return confirmSyncAllPeriods(this);" Visible='<%# IsBackupStaff() %>' ToolTip="Sinkronkan ulang seluruh periode pada database backup terhadap data aktif saat ini">
-                        <i class="fa fa-refresh"></i> <span>Sinkronkan Semua Periode</span>
+                    <asp:LinkButton ID="btnSyncAllPeriods" runat="server" CssClass="btn btn-sm btn-warning" style="font-size: 12px; font-weight: 600;" OnClick="btnSyncAllPeriods_Click" OnClientClick="return confirmSyncAllPeriods(this);" Visible='<%# IsBackupStaff() %>' ToolTip="Sinkronkan ulang hanya periode pada database backup yang berstatus selisih terhadap data aktif">
+                        <i class="fa fa-refresh"></i> <span>Sinkronkan Semua Selisih</span>
                     </asp:LinkButton>
                     <asp:LinkButton ID="btnCheckVerification" runat="server" CssClass="btn btn-sm btn-default" style="font-size: 12px; font-weight: 600;" OnClick="btnCheckVerification_Click" ToolTip="Periksa kesesuaian jumlah dan isi data seluruh periode">
                         <i class="fa fa-shield"></i> <span>Cek Verifikasi Sekarang</span>
@@ -1396,9 +1425,9 @@ function confirmSyncPeriod(button) {
     });
 }
 function confirmSyncAllPeriods(button) {
-    return backupConfirm(button, "Jalankan sinkronisasi backup untuk SEMUA periode yang tercatat pada database backup? Sistem akan menyalin ulang seluruh data aktif terbaru ke database backup.", {
-        title: "Konfirmasi Sinkronisasi Semua Periode",
-        confirmText: "Ya, Sinkronkan Semua",
+    return backupConfirm(button, "Jalankan sinkronisasi backup untuk SEMUA periode yang sudah ada di database backup dan berstatus SELISIH? Hanya periode selisih pada backup yang akan disalin ulang dari database aktif.", {
+        title: "Konfirmasi Sinkronisasi Periode Selisih",
+        confirmText: "Ya, Sinkronkan Selisih",
         confirmColor: "#f39c12",
         icon: "warning"
     });
